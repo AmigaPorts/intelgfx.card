@@ -25,3 +25,15 @@ struct IntelPlane {
 };
 
 BOOL readIntelPrimaryPlane(struct IntelGraphics* card, unsigned pipe, struct IntelPlane* plane);
+
+struct IntelPanelTiming {
+    ULONG pixel_clock_hz;
+    UWORD width, height;
+    UWORD htotal, vtotal;
+    UWORD hsync_start, hsync_end;
+    UWORD vsync_start, vsync_end;
+    UBYTE pipe;
+    BOOL hsync_positive, vsync_positive;
+};
+
+BOOL readIntelPanelTiming(struct IntelGraphics* card, struct IntelPanelTiming* timing);

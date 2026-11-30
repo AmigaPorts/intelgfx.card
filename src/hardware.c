@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "hardware.h"
 
+#include <stdint.h>
 #include <libraries/pcitags.h>
 #define __NOLIBBASE__
 #include <proto/exec.h>
@@ -119,5 +120,76 @@ BOOL readIntelPrimaryPlane(struct IntelGraphics* card, unsigned pipe, struct Int
     }
 
     *plane = state;
+    return TRUE;
+}
+
+static ULONG panelPixelClock(struct IntelGraphics* card)
+{
+    ULONG clocks, rates, locks, m, n;
+    if (!readIntelDisplay(card, 0x6c05c, &clocks) || !(clocks & 1) || (clocks & (1UL << 15)) ||
+        !readIntelDisplay(card, 0x6c058, &rates) || !readIntelDisplay(card, 0x6c060, &locks) ||
+        !readIntelDisplay(card, 0x6f040, &m) || !readIntelDisplay(card, 0x6f044, &n)) {
+        return 0;
+    }
+
+    unsigned pll = (clocks >> 1) & 3;
+    ULONG config = (rates >> (6 * pll)) & 63;
+    if (!(locks & (1UL << (8 * pll))) || !(config & 1) || (config & 32)) {
+        return 0;
+    }
+
+    /* DPLL_CTRL1 link rates expressed as DP symbols per second (8b/10b).
+     * The transcoder transmits the stream clock to link clock ratio as M/N. */
+    static const ULONG symbol_hz[] = {540000000, 270000000, 162000000, 324000000, 216000000, 432000000};
+    unsigned rate = (config >> 1) & 7;
+    m &= 0xffffff;
+    n &= 0xffffff;
+    if (rate >= sizeof(symbol_hz) / sizeof(symbol_hz[0]) || !m || !n) {
+        return 0;
+    }
+
+    uint64_t hz = ((uint64_t)symbol_hz[rate] * m + n / 2) / n;
+    return hz <= UINT32_MAX ? (ULONG)hz : 0;
+}
+
+/* Kaby Lake PRM, Vol. 2c, TRANS_DDI_FUNC_CTL_EDP and TRANS timing registers. */
+BOOL readIntelPanelTiming(struct IntelGraphics* card, struct IntelPanelTiming* timing)
+{
+    ULONG power, control, config, horizontal, vertical, hsync, vsync;
+    if (!timing || !readIntelDisplay(card, 0x45404, &power) || power == ~0UL ||
+        !(power & (1UL << 28)) || !readIntelDisplay(card, 0x6f400, &control) ||
+        !(control & (1UL << 31)) || ((control >> 24) & 7) != 2 ||
+        !readIntelDisplay(card, 0x7f008, &config) || !(config & (1UL << 30)) || ((config >> 21) & 3)) {
+        return FALSE;
+    }
+
+    /* The eDP transcoder can be driven by any of the three pipes. */
+    ULONG input = (control >> 12) & 7;
+    if (input != 0 && input != 5 && input != 6) {
+        return FALSE;
+    }
+
+    if (!readIntelDisplay(card, 0x6f000, &horizontal) || !readIntelDisplay(card, 0x6f008, &hsync) ||
+        !readIntelDisplay(card, 0x6f00c, &vertical) || !readIntelDisplay(card, 0x6f014, &vsync)) {
+        return FALSE;
+    }
+
+    struct IntelPanelTiming state = {
+        .pixel_clock_hz = panelPixelClock(card),
+        .width = (horizontal & 0x1fff) + 1, .height = (vertical & 0xfff) + 1,
+        .htotal = ((horizontal >> 16) & 0x1fff) + 1, .vtotal = ((vertical >> 16) & 0x1fff) + 1,
+        .hsync_start = (hsync & 0x1fff) + 1, .hsync_end = ((hsync >> 16) & 0x1fff) + 1,
+        .vsync_start = (vsync & 0x1fff) + 1, .vsync_end = ((vsync >> 16) & 0x1fff) + 1,
+        .pipe = input ? input - 4 : 0,
+        .hsync_positive = (control >> 16) & 1, .vsync_positive = (control >> 17) & 1
+    };
+
+    if (state.width > state.hsync_start || state.hsync_start >= state.hsync_end ||
+        state.hsync_end > state.htotal || state.height > state.vsync_start ||
+        state.vsync_start >= state.vsync_end || state.vsync_end > state.vtotal) {
+        return FALSE;
+    }
+
+    *timing = state;
     return TRUE;
 }
