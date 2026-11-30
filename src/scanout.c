@@ -1,0 +1,239 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "scanout.h"
+
+#include <stdint.h>
+#define __NOLIBBASE__
+#include <proto/pcie.h>
+
+#define ENABLE (1UL << 31)
+#define PAGE_SIZE 4096UL
+
+/* Kaby Lake PRM, vol. 2c and vol. 12. Plane and pipe registers advance
+ * by 0x1000 per pipe; each panel scaler advances by 0x100. */
+static ULONG planeBase(const struct IntelScanout* state)
+{
+    return 0x70180 + state->panel.pipe * 0x1000;
+}
+
+static ULONG scalerBase(const struct IntelScanout* state)
+{
+    return 0x68180 + state->panel.pipe * 0x800;
+}
+
+static BOOL snapshot(struct IntelGraphics* card, struct IntelScanout* state)
+{
+    ULONG value;
+    if (!readIntelPanelTiming(card, &state->panel) || !state->panel.pixel_clock_hz ||
+        !readIntelPrimaryPlane(card, state->panel.pipe, &state->boot) || !state->boot.enabled ||
+        (state->boot.control & ((7UL << 10) | 3)) ||
+        !readIntelDisplay(card, 0x43208, &value) || (value & ENABLE)) {
+        return FALSE;
+    }
+
+    /* Switching the one primary plane must not take another display or a
+     * firmware cursor out from under its owner. */
+    for (unsigned pipe = 0; pipe < 3; ++pipe) {
+        struct IntelPlane plane;
+        if (!readIntelPrimaryPlane(card, pipe, &plane)) {
+            return FALSE;
+        }
+        if (!plane.powered) {
+            continue;
+        }
+        if ((plane.enabled && pipe != state->panel.pipe) ||
+            !readIntelDisplay(card, 0x70280 + pipe * 0x1000, &value) || (value & ENABLE) ||
+            !readIntelDisplay(card, 0x70380 + pipe * 0x1000, &value) || (value & ENABLE) ||
+            !readIntelDisplay(card, 0x70080 + pipe * 0x1000, &value) || (value & 0x27)) {
+            return FALSE;
+        }
+    }
+
+    ULONG plane = planeBase(state);
+    ULONG pipe = state->panel.pipe * 0x1000;
+    ULONG allocation;
+    if (!readIntelDisplay(card, 0x6001c + pipe, &state->pipe_size) ||
+        !readIntelDisplay(card, plane + 0x0c, &state->plane_position) ||
+        !readIntelDisplay(card, plane + 0x24, &state->plane_offset) ||
+        !readIntelDisplay(card, 0x7027c + pipe, &allocation) ||
+        !readIntelDisplay(card, 0x70268 + pipe, &state->transition)) {
+        return FALSE;
+    }
+
+    ULONG first = allocation & 1023, last = (allocation >> 16) & 1023;
+    if (last < first || last - first + 1 < 160) {
+        return FALSE;
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        if (!readIntelDisplay(card, 0x70240 + pipe + i * 4, &state->watermark[i])) {
+            return FALSE;
+        }
+    }
+    for (unsigned i = 0; i < (state->panel.pipe == 2 ? 1U : 2U); ++i) {
+        ULONG reg = scalerBase(state) + i * 0x100;
+        if (!readIntelDisplay(card, reg, &state->scaler_control[i]) ||
+            !readIntelDisplay(card, reg - 12, &state->scaler_size[i])) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+BOOL acquireIntelScanout(struct IntelGraphics* card, struct IntelScanout* state)
+{
+    if (!snapshot(card, state)) {
+        return FALSE;
+    }
+
+    struct Library* PCIEBase = card->pci;
+    struct pci_dev* device = card->device;
+    ULONG aperture = pci_read_config_long(0x18, device) & ~15UL;
+    ULONG stolen = pci_read_config_long(0x5c, device) & 0xfff00000UL;
+    unsigned gms = pci_read_config_word(0x50, device) >> 8;
+    ULONG reserved, high;
+    if (!aperture || pci_read_config_long(0x1c, device) || !stolen || !gms || gms > 0x40 ||
+        !readIntelDisplay(card, 0x1082c0, &reserved) ||
+        !readIntelDisplay(card, 0x1082c4, &high) || high || !(reserved & 1)) {
+        return FALSE;
+    }
+
+    /* BIOS-owned boot scanout stays available to native screens. Only use
+     * preallocated graphics data below the protected stolen-memory region. */
+    uint64_t limit = (uint64_t)gms << 25;
+    ULONG protected_base = reserved & 0xfff00000UL;
+    if (protected_base <= stolen || protected_base - stolen > limit ||
+        state->plane_offset) {
+        return FALSE;
+    }
+    ULONG data_size = protected_base - stolen;
+    ULONG boot_pitch = (state->boot.stride & 1023) * 64;
+    uint64_t start = (state->boot.surface & ~4095UL) + (uint64_t)boot_pitch * state->boot.height;
+    start = (start + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    if (!boot_pitch || start >= data_size) {
+        return FALSE;
+    }
+
+    /* Three native 32-bit pages provide room for triple buffering. Verify the
+     * backing page of every advertised byte through the GPU's own GGTT. */
+    ULONG pitch = (state->panel.width * 4UL + 63) & ~63UL;
+    uint64_t wanted = ((uint64_t)pitch * state->panel.height * 3 + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    if (wanted > data_size - start) {
+        wanted = (data_size - start) & ~(PAGE_SIZE - 1);
+    }
+    if (wanted < (uint64_t)pitch * state->panel.height ||
+        (uint64_t)aperture + start + wanted > UINT64_C(0x100000000)) {
+        return FALSE;
+    }
+
+    ULONG first = (state->boot.surface & ~4095UL) / PAGE_SIZE;
+    ULONG last = (start + wanted) / PAGE_SIZE;
+    for (ULONG i = first; i < last; ++i) {
+        ULONG physical;
+        if (!readIntelGttPage(card, i, &physical) ||
+            physical != stolen + i * PAGE_SIZE) {
+            return FALSE;
+        }
+    }
+
+    state->gpu_base = (ULONG)start;
+    state->memory_size = (ULONG)wanted;
+    state->memory = ObtainPCIRegion(device, aperture + state->gpu_base, state->memory_size);
+    return state->memory != NULL;
+}
+
+void releaseIntelScanout(struct IntelGraphics* card, struct IntelScanout* state)
+{
+    if (state->memory) {
+        restoreIntelScanout(card, state);
+        struct Library* PCIEBase = card->pci;
+        ReleasePCIRegion(card->device, state->memory);
+        state->memory = NULL;
+    }
+}
+
+static void setWatermarks(struct IntelGraphics* card, const struct IntelScanout* state, BOOL original)
+{
+    ULONG base = 0x70240 + state->panel.pipe * 0x1000;
+    /* Vol. 12: single linear RGB plane with at least 160 DBUF blocks. */
+    for (unsigned i = 0; i < 8; ++i) {
+        ULONG value = original ? state->watermark[i] : i == 0 ? 0x800080a0 : 0;
+        writeIntelDisplay(card, base + i * 4, value);
+    }
+    writeIntelDisplay(card, base + 0x28, original ? state->transition : 0);
+}
+
+static void setScalers(struct IntelGraphics* card, const struct IntelScanout* state, BOOL original)
+{
+    for (unsigned i = 0; i < (state->panel.pipe == 2 ? 1U : 2U); ++i) {
+        if (state->scaler_control[i] & ENABLE) {
+            ULONG reg = scalerBase(state) + i * 0x100;
+            writeIntelDisplay(card, reg, original ? state->scaler_control[i] : 0);
+            writeIntelDisplay(card, reg - 12, original ? state->scaler_size[i] : 0);
+        }
+    }
+}
+
+BOOL programIntelScanout(struct IntelGraphics* card, struct IntelScanout* state, ULONG offset,
+    UWORD pitch, UWORD width, UWORD height, UWORD bytes)
+{
+    if (!state->memory || !pitch || (pitch & 63) || (bytes != 2 && bytes != 4) ||
+        (offset % bytes) || width != state->panel.width || height != state->panel.height ||
+        (ULONG)width * bytes > pitch ||
+        (uint64_t)offset + (uint64_t)(height - 1) * pitch + (ULONG)width * bytes > state->memory_size) {
+        return FALSE;
+    }
+
+    ULONG address = state->gpu_base + offset;
+    ULONG plane = planeBase(state);
+    ULONG within_page = address & (PAGE_SIZE - 1);
+    ULONG control = (state->boot.control & ~((15UL << 24) | (1UL << 20))) |
+        ((bytes == 2 ? 14UL : 4UL) << 24) | ENABLE;
+
+    if (!state->active) {
+        setWatermarks(card, state, FALSE);
+        setScalers(card, state, FALSE);
+        writeIntelDisplay(card, 0x6001c + state->panel.pipe * 0x1000,
+            ((ULONG)(width - 1) << 16) | (height - 1));
+    }
+    writeIntelDisplay(card, plane, control);
+    writeIntelDisplay(card, plane + 0x08, pitch / 64);
+    writeIntelDisplay(card, plane + 0x0c, 0);
+    writeIntelDisplay(card, plane + 0x10, ((ULONG)(height - 1) << 16) | (width - 1));
+    writeIntelDisplay(card, plane + 0x24, ((within_page / pitch) << 16) | ((within_page % pitch) / bytes));
+    writeIntelDisplay(card, plane + 0x1c, address & ~(PAGE_SIZE - 1));
+    state->active = TRUE;
+    return TRUE;
+}
+
+void restoreIntelScanout(struct IntelGraphics* card, struct IntelScanout* state)
+{
+    if (!state->active) {
+        return;
+    }
+    ULONG plane = planeBase(state);
+    setScalers(card, state, TRUE);
+    setWatermarks(card, state, TRUE);
+    writeIntelDisplay(card, 0x6001c + state->panel.pipe * 0x1000, state->pipe_size);
+    writeIntelDisplay(card, plane, state->boot.control);
+    writeIntelDisplay(card, plane + 0x08, state->boot.stride);
+    writeIntelDisplay(card, plane + 0x0c, state->plane_position);
+    writeIntelDisplay(card, plane + 0x10, ((ULONG)(state->boot.height - 1) << 16) | (state->boot.width - 1));
+    writeIntelDisplay(card, plane + 0x24, state->plane_offset);
+    writeIntelDisplay(card, plane + 0x1c, state->boot.surface);
+    state->active = FALSE;
+}
+
+void blankIntelScanout(struct IntelGraphics* card, const struct IntelScanout* state, BOOL blank)
+{
+    ULONG plane = planeBase(state), control, surface;
+    if (state->active && readIntelDisplay(card, plane, &control) && readIntelDisplay(card, plane + 0x1c, &surface)) {
+        writeIntelDisplay(card, plane, blank ? control & ~ENABLE : control | ENABLE);
+        writeIntelDisplay(card, plane + 0x1c, surface);
+    }
+}
+
+BOOL intelVerticalBlank(struct IntelGraphics* card, const struct IntelPanelTiming* panel)
+{
+    ULONG line;
+    return readIntelDisplay(card, 0x70000 + panel->pipe * 0x1000, &line) &&
+        (line & 0x1fff) >= panel->height;
+}

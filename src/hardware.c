@@ -89,6 +89,57 @@ BOOL readIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG* value)
     return TRUE;
 }
 
+void writeIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG value)
+{
+    struct Library* PCIEBase = card->pci;
+    if (card->mmio) {
+        pci_outl(value, card->mmio + offset);
+        return;
+    }
+
+    struct ExecBase* SysBase = card->exec;
+    Disable();
+    ULONG previous = pci_inl(card->index_port);
+    pci_outl(offset, card->index_port);
+    pci_outl(value, card->index_port + 4);
+    pci_outl(previous, card->index_port);
+    Enable();
+}
+
+BOOL readIntelGttPage(struct IntelGraphics* card, ULONG page, ULONG* physical)
+{
+    struct Library* PCIEBase = card->pci;
+    ULONG offset = page * 8;
+    ULONG low, high;
+
+    if (!physical || page >= 0x100000 || card->mmio_size < 0x1000000) {
+        return FALSE;
+    }
+
+    if (card->mmio) {
+        low = pci_inl(card->mmio + 0x800000 + offset);
+        high = pci_inl(card->mmio + 0x800004 + offset);
+    } else {
+        struct ExecBase* SysBase = card->exec;
+        Disable();
+        ULONG previous = pci_inl(card->index_port);
+        /* The indexed port selects the GGTT with bit 0. */
+        pci_outl(offset | 1, card->index_port);
+        low = pci_inl(card->index_port + 4);
+        pci_outl((offset + 4) | 1, card->index_port);
+        high = pci_inl(card->index_port + 4);
+        pci_outl(previous, card->index_port);
+        Enable();
+    }
+
+    if (!(low & 1) || high) {
+        return FALSE;
+    }
+
+    *physical = low & ~4095UL;
+    return TRUE;
+}
+
 BOOL readIntelPrimaryPlane(struct IntelGraphics* card, unsigned pipe, struct IntelPlane* plane)
 {
     ULONG power;

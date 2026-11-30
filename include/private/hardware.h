@@ -18,6 +18,9 @@ BOOL openIntelGraphics(struct IntelGraphics* card, struct ExecBase* exec, struct
 void closeIntelGraphics(struct IntelGraphics* card);
 BOOL readIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG* value);
 
+void writeIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG value);
+BOOL readIntelGttPage(struct IntelGraphics* card, ULONG page, ULONG* physical);
+
 struct IntelPlane {
     BOOL powered, enabled;
     UWORD width, height;
