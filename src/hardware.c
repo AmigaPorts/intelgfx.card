@@ -38,10 +38,8 @@ BOOL openIntelGraphics(struct IntelGraphics* card, struct ExecBase* exec, struct
     card->mmio_size = mmio_size;
     UWORD command = pci_read_config_word(4, device);
     if (mmio && (command & 2)) {
-        ULONG bus = (ULONG)pci_logic_to_physic_addr((APTR)mmio, device);
-        if (bus) {
-            card->mmio = ObtainPCIRegion(device, bus, mmio_size);
-        }
+        /* PRM_MemoryAddr0 is the CPU mapping even when BAR0 is above 4 GiB. */
+        card->mmio = (UBYTE*)mmio;
     }
     if (!card->mmio && (command & 1) && (port_flags & 1) && port_size >= 8 && port && !(port & 3)) {
         card->index_port = (UBYTE*)port;
@@ -57,9 +55,6 @@ void closeIntelGraphics(struct IntelGraphics* card)
 {
     if (card && card->device) {
         struct Library* PCIEBase = card->pci;
-        if (card->mmio) {
-            ReleasePCIRegion(card->device, card->mmio);
-        }
         struct TagItem owner[] = {{PRM_BoardOwner, 0}, {TAG_DONE, 0}};
         SetBoardAttrsA(card->device, owner);
         card->device = NULL;
