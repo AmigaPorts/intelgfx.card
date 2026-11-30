@@ -87,3 +87,37 @@ BOOL readIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG* value)
     }
     return TRUE;
 }
+
+BOOL readIntelPrimaryPlane(struct IntelGraphics* card, unsigned pipe, struct IntelPlane* plane)
+{
+    ULONG power;
+    if (!plane || pipe > 2 || !readIntelDisplay(card, 0x45404, &power) || power == ~0UL) {
+        return FALSE;
+    }
+
+    struct IntelPlane state = {0};
+    ULONG well = pipe == 0 ? 1UL << 28 : 1UL << 30;
+    state.powered = (power & well) != 0;
+    if (state.powered) {
+        ULONG base = 0x70180 + pipe * 0x1000;
+        if (!readIntelDisplay(card, base, &state.control) || state.control == ~0UL) {
+            return FALSE;
+        }
+
+        state.enabled = (state.control >> 31) != 0;
+        if (state.enabled) {
+            ULONG size;
+            if (!readIntelDisplay(card, base + 0x08, &state.stride) ||
+                !readIntelDisplay(card, base + 0x10, &size) ||
+                !readIntelDisplay(card, base + 0x1c, &state.surface)) {
+                return FALSE;
+            }
+
+            state.width = (size & 0x1fff) + 1;
+            state.height = ((size >> 16) & 0xfff) + 1;
+        }
+    }
+
+    *plane = state;
+    return TRUE;
+}

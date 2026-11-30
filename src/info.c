@@ -20,14 +20,19 @@ int main(void)
     if (ok) {
         printf("8086:5917 display registers via %s\n", card.mmio ? "memory BAR" : "indexed I/O BAR");
         for (unsigned pipe = 0; pipe < 3; ++pipe) {
-            ULONG control, stride, size, surface;
-            ULONG offset = pipe * 0x1000;
-            readIntelDisplay(&card, 0x70180 + offset, &control);
-            readIntelDisplay(&card, 0x70188 + offset, &stride);
-            readIntelDisplay(&card, 0x70190 + offset, &size);
-            readIntelDisplay(&card, 0x7019c + offset, &surface);
-            printf("Pipe %c primary control %08lx stride %08lx size %08lx surface %08lx\n",
-                'A' + pipe, control, stride, size, surface);
+            struct IntelPlane plane;
+            if (!readIntelPrimaryPlane(&card, pipe, &plane)) {
+                printf("Pipe %c register read failed\n", 'A' + pipe);
+                ok = FALSE;
+                continue;
+            }
+
+            if (plane.enabled) {
+                printf("Pipe %c primary %u x %u, control %08lx stride %08lx surface %08lx\n",
+                    'A' + pipe, (unsigned)plane.width, (unsigned)plane.height, plane.control, plane.stride, plane.surface);
+            } else {
+                printf("Pipe %c %s\n", 'A' + pipe, plane.powered ? "primary disabled" : "powered down");
+            }
         }
         closeIntelGraphics(&card);
     } else {
