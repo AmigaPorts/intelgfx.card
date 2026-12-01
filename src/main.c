@@ -24,8 +24,7 @@ LONG __attribute__((used, section(".text.entry"))) doNotExecute(void)
 extern const char rom_end;
 static const char device_name[] = LIBRARY_NAME;
 static const char device_id[] = VERSION_STRING;
-#define BOARD_NAME "UHD620"
-static const char board_name[] = BOARD_NAME;
+static const char board_name[] = INTEL_BOARD_NAME;
 
 // rtg.library 40 appends the decimal board number and "-P96Mode" to this name.
 _Static_assert(sizeof(board_name) + sizeof("65535-P96Mode") - 1 <= sizeof(((struct LibResolution*)0)->Name),
@@ -383,6 +382,7 @@ static BOOL initCard(struct BoardInfo* board asm("a0"), const char** tooltypes a
     AddTail((struct List*)&board->ResolutionsList, &resolution->Node);
     card->visible = TRUE;
     card->initialized = TRUE;
+    publishIntelEdid(&card->hardware, board->BoardNum);
     return TRUE;
 }
 

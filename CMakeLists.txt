@@ -21,6 +21,7 @@ target_compile_options(intelgfx_hardware PRIVATE -Os -m68040 -fomit-frame-pointe
 
 add_executable(intelgfx.card
     src/main.c
+    src/edid.c
 )
 
 target_include_directories(intelgfx.card PRIVATE include/private)
@@ -49,3 +50,9 @@ target_compile_options(IntelGfxInfo PRIVATE -Os -m68040 -Wall -Wextra -Werror)
 target_link_options(IntelGfxInfo PRIVATE -m68040)
 install(TARGETS IntelGfxInfo RUNTIME DESTINATION Utilities)
 install(FILES LICENSE README.md DESTINATION Documentation/intelgfx.card)
+
+add_executable(IntelEdidTest EXCLUDE_FROM_ALL tests/edid.c src/edid.c)
+target_include_directories(IntelEdidTest PRIVATE include/private)
+target_link_libraries(IntelEdidTest PRIVATE pcie)
+target_compile_options(IntelEdidTest PRIVATE -Os -m68040 -Wall -Wextra -Werror)
+target_link_options(IntelEdidTest PRIVATE -m68040)

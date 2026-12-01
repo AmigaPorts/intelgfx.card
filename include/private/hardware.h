@@ -4,6 +4,8 @@
 #include <exec/execbase.h>
 #include <libraries/openpci.h>
 
+#define INTEL_BOARD_NAME "UHD620"
+
 struct IntelGraphics {
     struct ExecBase* exec;
     struct Library* pci;
@@ -19,6 +21,7 @@ void closeIntelGraphics(struct IntelGraphics* card);
 BOOL readIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG* value);
 
 void writeIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG value);
+void publishIntelEdid(struct IntelGraphics* card, unsigned unit);
 BOOL readIntelGttPage(struct IntelGraphics* card, ULONG page, ULONG* physical);
 
 struct IntelPlane {
