@@ -12,7 +12,7 @@ The driver reads the eDP panel's EDID and publishes it as `ENV:P96-UHD620-<unit>
 `P96Modes LIST BOARD=UHD620` reads it automatically. To generate a mode for an
 existing UHD620 profile, specify the active panel timing and a depth of 16 or 32.
 For a 1920×1080 panel running at 60 Hz, use the following command.
-[P96Modes source](https://github.com/MBeijer/Emu68-tools/tree/feature/wip/P96Modes)
+[P96Modes source](https://github.com/AmigaPorts/P96Modes)
 
 ```text
 P96Modes DEVS:Picasso96Settings RAM:Picasso96Settings.new 1920 1080 16 BOARD=UHD620 HZ=60
