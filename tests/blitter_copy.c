@@ -1,0 +1,210 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "blitter_copy.h"
+#include "render_memory.h"
+#include <stdio.h>
+#include <string.h>
+
+#define CHECK(v) do { if (!(v)) { printf("Failed at line %d\n", __LINE__); return false; } } while (0)
+enum { PAGE = 4096, BYTES = 6 * PAGE };
+static const struct IntelRcsMapping maps[] = {
+    {0xfffff000ULL, 0x2000000, 2 * PAGE, true}, {0x100008000ULL, 0x2002000, PAGE, true},
+    {0x100010000ULL, 0x2003000, 2 * PAGE, true}, {0x100020000ULL, 0x2000000, 2 * PAGE, true}
+};
+static uint8_t video[BYTES], visible[BYTES], expected[BYTES];
+
+static size_t indexOf(uint64_t va)
+{
+    for (unsigned i = 0; i < 4; ++i) {
+        if (va >= maps[i].address && va - maps[i].address < maps[i].bytes) {
+            return maps[i].physical - maps[0].physical + (size_t)(va - maps[i].address);
+        }
+    }
+    return BYTES;
+}
+
+static uint64_t address(const uint32_t* p)
+{
+    return (uint64_t)intelGpuWord(p[1]) << 32 | intelGpuWord(p[0]);
+}
+
+static bool rowsOverlap(size_t src, unsigned sp, size_t dst, unsigned dp, unsigned rows, unsigned bytes)
+{
+    for (unsigned i = 0; i < rows; ++i) {
+        size_t in = src + i * sp;
+        for (unsigned j = 0; j < rows; ++j) {
+            size_t out = dst + j * dp;
+            if (in < out + bytes && out < in + bytes) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The model keeps preceding writes invisible to later source reads until
+ * MI_FLUSH_DW. It checks full native fields and never permits overlap inside
+ * an individual copy. This exercises the snapshot and ordering requirements. */
+static bool execute(const uint32_t* p, size_t count)
+{
+    size_t i = 0;
+    while (i < count) {
+        uint32_t opcode = intelGpuWord(p[i]);
+        if (opcode == 0x05000000) {
+            return i + 1 == count;
+        }
+        if (opcode == 0x13000003) {
+            CHECK(count - i > 5 && !p[i+1] && !p[i+2] && !p[i+3] && !p[i+4]);
+            memcpy(visible, video, BYTES);
+            i += 5;
+            continue;
+        }
+        CHECK(count - i > 10);
+        uint32_t control = intelGpuWord(p[i+1]);
+        unsigned depth = control >> 24;
+        CHECK(depth == 0 || depth == 1 || depth == 3);
+        unsigned cpp = depth == 3 ? 4 : depth + 1;
+        CHECK(opcode == (cpp == 4 ? 0x54f00008U : 0x54c00008U));
+        CHECK((control & 0x00ff0000U) == 0x00cc0000U);
+        unsigned dp = control & 65535, sp = intelGpuWord(p[i+7]);
+        unsigned d0 = intelGpuWord(p[i+2]), d1 = intelGpuWord(p[i+3]), s0 = intelGpuWord(p[i+6]);
+        unsigned w = (d1 & 65535) - (d0 & 65535), h = (d1 >> 16) - (d0 >> 16);
+        size_t src = indexOf(address(p+i+8)) + (s0 >> 16) * sp + (s0 & 65535) * cpp;
+        size_t dst = indexOf(address(p+i+4)) + (d0 >> 16) * dp + (d0 & 65535) * cpp;
+        CHECK(w && h && w <= sp / cpp && w <= dp / cpp && h < 30);
+        CHECK(!((address(p + i + 8) | address(p + i + 4)) & 63));
+        CHECK(src + (h-1)*sp + w*cpp <= BYTES && dst + (h-1)*dp + w*cpp <= BYTES);
+        CHECK(!rowsOverlap(src, sp, dst, dp, h, w * cpp));
+        for (unsigned row = 0; row < h; ++row) {
+            memcpy(video + dst + row*dp, visible + src + row*sp, w*cpp);
+        }
+        i += 10;
+    }
+    return false;
+}
+
+static bool sample(unsigned cpp, unsigned direction, unsigned layout)
+{
+    struct IntelBltSurface src = {0, 64, 128, 27, 21};
+    struct IntelBltSurface dst = src;
+    unsigned x = 5, y = 5;
+    struct IntelBltRect rect = {6, 6, 13, 9};
+    x += direction % 3;
+    y += direction / 3;
+    if (layout == 1) {
+        dst.mapping = 1;
+    } else if (layout == 2) {
+        dst.mapping = 3; /* A second GPU VA aliases the first surface's physical pages. */
+        dst.offset = 128;
+        dst.pitch = 132;
+    } else if (layout == 3) {
+        dst.offset = PAGE; /* Disjoint views of one P96 allocation, across 4 GiB. */
+    } else if (layout == 7) {
+        src.offset += 32;
+        dst.mapping = 1;
+        dst.offset += 16;
+        rect.x = x = 0;
+        src.width = dst.width = rect.width = src.pitch / cpp;
+    } else if (layout >= 4) {
+        rect.x = 2;
+        rect.width = 4;
+        x = 23; /* Disjoint columns, including views with different bases. */
+        if (layout >= 5) {
+            dst.mapping = 3;
+            dst.offset = 128;
+        }
+        if (layout == 6) {
+            x = 16; /* At 32 bpp a destination row crosses the next source row. */
+        }
+    }
+    for (unsigned i = 0; i < BYTES; ++i) {
+        video[i] = (uint8_t)((i * 13 + (i >> 7) * 11) ^ (i >> 8));
+    }
+    memcpy(expected, video, BYTES);
+    memcpy(visible, video, BYTES);
+
+    size_t s = maps[src.mapping].physical - maps[0].physical + src.offset + rect.y*src.pitch + rect.x*cpp;
+    size_t d = maps[dst.mapping].physical - maps[0].physical + dst.offset + y*dst.pitch + x*cpp;
+    bool stage = layout == 2 || rowsOverlap(s, src.pitch, d, dst.pitch, rect.height, rect.width * cpp);
+    for (unsigned row = 0; row < rect.height; ++row) {
+        const uint8_t* input = visible + s + row*src.pitch;
+        memcpy(expected + d + row*dst.pitch, input, rect.width*cpp);
+        if (stage) {
+            memcpy(expected + 3*PAGE + row*64, input, rect.width*cpp);
+        }
+    }
+
+    _Alignas(4) uint32_t packet[28];
+    memset(packet, 0x37, sizeof(packet));
+    size_t words = encodeIntelBcsCopy(maps, 4, &src, &dst, rect, x, y, cpp, 2, packet+1, 26);
+    CHECK(words == (stage ? 26U : 11U));
+    CHECK(execute(packet+1, words) && !memcmp(video, expected, BYTES));
+    CHECK(packet[0] == 0x37373737 && packet[words + 1] == 0x37373737);
+    return true;
+}
+
+static bool rejected(void)
+{
+    struct IntelBltSurface s = {0, 64, 128, 27, 21};
+    struct IntelBltSurface d = s;
+    struct IntelBltRect r = {6, 6, 13, 9};
+    _Alignas(4) uint32_t words[27];
+    memset(words, 0x37, sizeof(words));
+#define COPY() encodeIntelBcsCopy(maps, 4, &s, &d, r, 2, 1, 4, 2, words, 26)
+    CHECK(!encodeIntelBcsCopy(maps, 4, &s, &d, r, 2, 1, 4, 3, words, 26)); /* aliased scratch */
+    CHECK(!encodeIntelBcsCopy(maps, 4, &s, &d, r, 2, 1, 4, 2, words, 25));
+    CHECK(!encodeIntelBcsCopy(maps, 4, &s, &d, r, UINT32_MAX, 1, 4, 2, words, 26));
+    CHECK(!encodeIntelBcsCopy(maps, 4, &s, &d, r, 2, 1, 3, 2, words, 26));
+    struct IntelRcsMapping readonly[4];
+    memcpy(readonly, maps, sizeof(readonly));
+    readonly[0].writable = false;
+    CHECK(!encodeIntelBcsCopy(readonly, 4, &s, &d, r, 2, 1, 4, 2, words, 26));
+    s.pitch = 0x8000;
+    CHECK(!COPY());
+    s.pitch = 128;
+    s.offset = 2;
+    CHECK(!COPY());
+    s.offset = 8192;
+    CHECK(!COPY());
+    s.offset = 64;
+    r.height = 0;
+    CHECK(!COPY());
+    r.height = 0xfffffffeU;
+    CHECK(!COPY());
+    for (unsigned i = 0; i < 27; ++i) {
+        CHECK(words[i] == 0x37373737U);
+    }
+
+    struct IntelRcsRegion page = {words, 0xfffff000, 0x2000000, 4096};
+    CHECK(!encodeIntelBcsFence(&page, 32, 1, words, 5)); /* KBL address-bit-5 erratum. */
+    CHECK(!encodeIntelBcsFence(&page, 4096, 1, words, 5));
+    CHECK(!encodeIntelBcsFence(&page, 1, 1, words, 5));
+    CHECK(!encodeIntelBcsFence(&page, 0, 0, words, 5));
+    CHECK(!encodeIntelBcsFence(&page, 0, 1, words, 4));
+    for (unsigned i = 0; i < 27; ++i) {
+        CHECK(words[i] == 0x37373737U);
+    }
+    CHECK(encodeIntelBcsFence(&page, 64, 0x99a37e56, words, 5) == 5);
+    CHECK(intelGpuWord(words[0]) == 0x13004003 && intelGpuWord(words[1]) == 0xfffff044);
+    CHECK(!words[2] && intelGpuWord(words[3]) == 0x99a37e56 && intelGpuWord(words[4]) == 0x665c81a9);
+    CHECK(words[5] == 0x37373737U);
+    return true;
+}
+
+int main(void)
+{
+    for (unsigned cpp = 1; cpp <= 4; cpp *= 2) {
+        for (unsigned layout = 0; layout < 8; ++layout) {
+            for (unsigned direction = 0; direction < 9; ++direction) {
+                if (!sample(cpp, direction, layout)) {
+                    return 20;
+                }
+            }
+        }
+    }
+    if (!rejected()) {
+        return 20;
+    }
+    puts("216 guarded BCS copies: 8/16/32bpp, overlap directions, mixed pitches, physical aliases,");
+    puts("disjoint columns, displaced views, tight rows, scratch flush visibility and GGTT fences.");
+    return 0;
+}

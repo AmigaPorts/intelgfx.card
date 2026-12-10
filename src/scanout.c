@@ -75,6 +75,9 @@ static BOOL snapshot(struct IntelGraphics* card, struct IntelScanout* state)
             return FALSE;
         }
     }
+    /* Changing the legacy palette is sufficient only in 8-bit gamma mode.
+     * Leave a firmware-calibrated precision palette in its original mode. */
+    state->indexed_supported = readIntelDisplay(card, 0x4a480 + state->panel.pipe * 0x800, &value) && !(value & 3);
     return TRUE;
 }
 
@@ -134,6 +137,9 @@ BOOL acquireIntelScanout(struct IntelGraphics* card, struct IntelScanout* state)
         }
     }
 
+    state->aperture = aperture;
+    state->stolen = stolen;
+    state->data_size = data_size;
     state->gpu_base = (ULONG)start;
     state->memory_size = (ULONG)wanted;
     state->memory = ObtainPCIRegion(device, aperture + state->gpu_base, state->memory_size);
@@ -172,10 +178,42 @@ static void setScalers(struct IntelGraphics* card, const struct IntelScanout* st
     }
 }
 
-BOOL programIntelScanout(struct IntelGraphics* card, struct IntelScanout* state, ULONG offset,
-    UWORD pitch, UWORD width, UWORD height, UWORD bytes)
+static ULONG paletteBase(const struct IntelScanout* state)
 {
-    if (!state->memory || !pitch || (pitch & 63) || (bytes != 2 && bytes != 4) ||
+    return 0x4a000 + state->panel.pipe * 0x800;
+}
+
+void setIntelPalette(struct IntelGraphics* card, const struct IntelScanout* state,
+    UWORD first, UWORD count, const UBYTE* palette)
+{
+    if (!state->indexed_active || first >= 256 || !palette) {
+        return;
+    }
+
+    ULONG base = paletteBase(state);
+    for (unsigned i = first; i < (unsigned)first + count && i < 256; ++i) {
+        const UBYTE* color = palette + 3 * i;
+        ULONG entry = (ULONG)color[0] << 16 | (ULONG)color[1] << 8 | color[2];
+        writeIntelDisplay(card, base + i * 4, entry);
+    }
+}
+
+static void restorePalette(struct IntelGraphics* card, struct IntelScanout* state)
+{
+    if (state->indexed_active) {
+        ULONG base = paletteBase(state);
+        for (unsigned i = 0; i < 256; ++i) {
+            writeIntelDisplay(card, base + i * 4, state->saved_palette[i]);
+        }
+        state->indexed_active = FALSE;
+    }
+}
+
+BOOL programIntelScanout(struct IntelGraphics* card, struct IntelScanout* state, ULONG offset,
+    UWORD pitch, UWORD width, UWORD height, UWORD bytes, const UBYTE* palette)
+{
+    if (!state->memory || !pitch || (pitch & 63) || (bytes != 1 && bytes != 2 && bytes != 4) ||
+        (bytes == 1 && (!state->indexed_supported || !palette)) ||
         (offset % bytes) || width != state->panel.width || height != state->panel.height ||
         (ULONG)width * bytes > pitch ||
         (uint64_t)offset + (uint64_t)(height - 1) * pitch + (ULONG)width * bytes > state->memory_size) {
@@ -186,7 +224,24 @@ BOOL programIntelScanout(struct IntelGraphics* card, struct IntelScanout* state,
     ULONG plane = planeBase(state);
     ULONG within_page = address & (PAGE_SIZE - 1);
     ULONG control = (state->boot.control & ~((15UL << 24) | (1UL << 20))) |
-        ((bytes == 2 ? 14UL : 4UL) << 24) | ENABLE;
+        ((bytes == 1 ? 12UL : bytes == 2 ? 14UL : 4UL) << 24) | ENABLE;
+
+    if (bytes == 1) {
+        /* Indexed pixels pass through the pipe's 256-entry RGB lookup table. */
+        control = (control & ~((3UL << 21) | (1UL << 23))) | (1UL << 30);
+        if (!state->indexed_active) {
+            ULONG base = paletteBase(state);
+            for (unsigned i = 0; i < 256; ++i) {
+                if (!readIntelDisplay(card, base + i * 4, &state->saved_palette[i])) {
+                    return FALSE;
+                }
+            }
+            state->indexed_active = TRUE;
+            setIntelPalette(card, state, 0, 256, palette);
+        }
+    } else {
+        restorePalette(card, state);
+    }
 
     if (!state->active) {
         setWatermarks(card, state, FALSE);
@@ -210,6 +265,7 @@ void restoreIntelScanout(struct IntelGraphics* card, struct IntelScanout* state)
         return;
     }
     ULONG plane = planeBase(state);
+    restorePalette(card, state);
     setScalers(card, state, TRUE);
     setWatermarks(card, state, TRUE);
     writeIntelDisplay(card, 0x6001c + state->panel.pipe * 0x1000, state->pipe_size);
