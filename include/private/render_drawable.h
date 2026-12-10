@@ -30,3 +30,7 @@ bool initIntelP96Aperture(struct IntelP96Aperture* aperture, uintptr_t cpu,
 int bindIntelP96Drawable(const struct IntelP96Aperture* aperture, uintptr_t memory, uint32_t pitch,
     unsigned width, unsigned height, enum IntelRenderFormat format, unsigned mocs,
     struct IntelRenderSurface* target);
+
+/* Only the single-level allocation supplied by P96 may back either view. */
+int bindIntelP96ColorImage(const struct IntelP96Aperture* aperture, uintptr_t memory, uint32_t bytes,
+    unsigned width, unsigned height, unsigned mocs, struct IntelRenderSurface* image);

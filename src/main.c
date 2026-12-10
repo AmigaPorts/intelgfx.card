@@ -7,6 +7,9 @@
 #include "render_fixture.h"
 #else
 #include "programmable.h"
+#ifdef INTEL_RTG3D_TRIAL
+#include "rtg3d_trial.h"
+#endif
 #endif
 
 #include <stdint.h>
@@ -50,6 +53,9 @@ struct IntelCard {
     struct IntelFixture* pending_test;
 #else
     struct Intel3DDevice* render;
+#ifdef INTEL_RTG3D_TRIAL
+    struct IntelRTGTrialProvider trial;
+#endif
 #endif
 };
 
@@ -408,6 +414,12 @@ static BOOL initCard(struct BoardInfo* board asm("a0"), const char** tooltypes a
     }
 #endif
     publishIntelEdid(&card->hardware, board->BoardNum);
+#ifdef INTEL_RTG3D_AUTO_TRIAL
+    struct Library* registry = OpenLibrary("rtg3d.library", RTG3D_ABI_VERSION);
+    if (registry && intelRTGTrialRegistration(&card->trial, &base->card.LibBase, board, registry, TRUE) != RTG3D_OK) {
+        CloseLibrary(registry);
+    }
+#endif
     return TRUE;
 }
 
@@ -509,6 +521,22 @@ struct Intel3DContext* openIntel3DOnBoard(struct Library* library, const struct 
     return NULL;
 }
 
+#ifdef INTEL_RTG3D_TRIAL
+static LONG trialRegistration(struct Library* registry asm("a0"), APTR memory asm("a1"),
+    ULONG add asm("d0"), struct IntelBase* base asm("a6"))
+{
+    for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct IntelCard* card = (APTR)node;
+
+        if (card->initialized && card->board->MemoryBase == memory) {
+            return intelRTGTrialRegistration(&card->trial, &base->card.LibBase, card->board, registry, add);
+        }
+    }
+
+    return RTG3D_NO_PROVIDER;
+}
+#endif
+
 static const struct Intel3DInterface* getIntel3DInterface(ULONG version asm("d0"))
 {
     return version == INTEL_3D_INTERFACE_VERSION ? &intel3DInterface : NULL;
@@ -558,6 +586,9 @@ static const APTR functions[] = {openLib, closeLib, expungeLib, reserved, findCa
     runTest,
 #else
     getIntel3DInterface,
+#ifdef INTEL_RTG3D_TRIAL
+    trialRegistration,
+#endif
 #endif
     (APTR)-1};
 static const ULONG init_table[] = {sizeof(struct IntelBase), (ULONG)functions, 0, (ULONG)initLib};

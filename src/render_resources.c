@@ -4,8 +4,11 @@
 static bool addVersion(struct IntelHeldResources* held, struct IntelResourceGeneration* version,
     enum IntelResourceKind kind)
 {
+    bool image = version && version->kind == INTEL_RESOURCE_COLOR_IMAGE &&
+        (kind == INTEL_RESOURCE_TARGET || kind == INTEL_RESOURCE_TEXTURE);
+
     if (!version || !version->references || version->references == UINT32_MAX ||
-        version->kind != kind || !version->destroy) {
+        (version->kind != kind && !image) || !version->destroy) {
         return false;
     }
     for (unsigned i = 0; i < held->count; ++i) {
@@ -30,7 +33,7 @@ bool holdIntelDrawResources(struct IntelHeldResources* held, const struct IntelD
         return false;
     }
     for (unsigned i = 0; i < draw->texture_count; ++i) {
-        if (!addVersion(&next, draw->textures[i], INTEL_RESOURCE_TEXTURE)) {
+        if (draw->textures[i] == draw->target || !addVersion(&next, draw->textures[i], INTEL_RESOURCE_TEXTURE)) {
             return false;
         }
     }

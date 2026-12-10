@@ -13,6 +13,8 @@ enum IntelTextureAddress {
 struct IntelSampleState {
     enum IntelTextureAddress u, v;
     bool linear_min, linear_mag;
+    enum { INTEL_MIP_NONE, INTEL_MIP_NEAREST, INTEL_MIP_LINEAR } mip;
+    unsigned last_level;
 };
 
 /* Encode a normalized sampler for a single-level, two-dimensional image.

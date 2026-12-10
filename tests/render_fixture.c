@@ -344,7 +344,7 @@ static bool runOwnerFixture(struct IntelOwnerFixture* f, struct IntelGraphics* h
         page[i] = intelGpuWord((x >= 3 && x < WIDTH-3 && y >= 3 && y < HEIGHT-3) ? QUAD_PIXEL : GUARD_PIXEL);
     }
     f->image = (struct RenderInfo){.Memory=(void*)(page + TARGET_SKIP/4), .BytesPerRow=PITCH, .RGBFormat=RGBFB_R8G8B8A8};
-    f->target = (struct IntelP96Target){{INTEL_RESOURCE_TARGET,1,releaseOwnerGeneration},&f->image,WIDTH,HEIGHT};
+    f->target = (struct IntelP96Target){{INTEL_RESOURCE_TARGET,1,releaseOwnerGeneration},&f->image,WIDTH,HEIGHT,NULL};
     f->program = (struct IntelP96Program){{INTEL_RESOURCE_PROGRAM,1,releaseOwnerGeneration},
         {.vs={texture_vs,sizeof(texture_vs),2}, .ps8={texture_ps8,sizeof(texture_ps8),4},
         .ps16={texture_ps16,sizeof(texture_ps16),6}, .vs_read_length=1, .vue_slots=3,

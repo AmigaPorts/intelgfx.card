@@ -24,3 +24,9 @@ struct IntelUrbLimits {
 bool buildIntelColorPipeline(const struct IntelLinkedColor* program, const struct IntelUrbLimits* limits,
     uint64_t heap_offset, volatile uint8_t* instructions, size_t instruction_capacity,
     uint32_t* words, size_t word_capacity, size_t* instruction_bytes, size_t* word_count);
+
+struct IntelRasterOptions;
+bool buildIntelRasterPipeline(const struct IntelLinkedColor* program, const struct IntelUrbLimits* limits,
+    uint64_t heap_offset, volatile uint8_t* instructions, size_t instruction_capacity,
+    uint32_t* words, size_t word_capacity, size_t* instruction_bytes, size_t* word_count,
+    const struct IntelRasterOptions* raster);

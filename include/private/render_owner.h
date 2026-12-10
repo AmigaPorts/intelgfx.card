@@ -29,6 +29,8 @@ struct IntelRenderOwner {
     struct IntelHeldResources held[4];
     struct IntelRenderService service;
     struct SignalSemaphore lock;
+    struct IntelGraphics* hardware;
+    struct IntelTicketWaiter* waiters;
     bool ready;
 };
 
@@ -55,12 +57,13 @@ struct IntelP96Target {
     struct IntelResourceGeneration generation;
     const struct RenderInfo* image;
     unsigned width, height;
+    struct IntelP96Texture* color_image;
 };
 
 struct IntelP96Texture {
     struct IntelResourceGeneration generation;
     struct IntelRenderSurface image;
-    unsigned mapping;
+    unsigned mapping, levels;
 };
 
 struct IntelP96Sampler {

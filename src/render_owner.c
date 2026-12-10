@@ -2,10 +2,24 @@
 #include "render_owner.h"
 #include "render_context.h"
 #include "scanout.h"
+#include "fence_wait.h"
+#include "hardware.h"
 #include <boardinfo.h>
 #define __NOLIBBASE__
 #include <proto/pcie.h>
 #include <proto/exec.h>
+
+struct IntelTicketWaiter {
+    struct IntelTicketWaiter* next;
+    struct Task* task;
+    uint64_t ticket;
+    ULONG signal;
+};
+
+static bool outstanding(enum IntelDrawStatus status)
+{
+    return status == INTEL_DRAW_QUEUED || status == INTEL_DRAW_SUBMITTED;
+}
 
 /* The worker and public entry points share this semaphore. This worker
  * never takes BoardLock or calls into a client task's bitmap semaphore. */
@@ -17,6 +31,13 @@ static bool advanceRenderer(void* arg)
     if (!serviceIntelDraws(&o->streams)) {
         loseIntelDrawStreams(&o->streams);
     }
+    for (struct IntelTicketWaiter* w = o->waiters; w; w = w->next) {
+        if (w->signal && !outstanding(statusIntelDraw(&o->streams, w->ticket))) {
+            Signal(w->task, w->signal);
+            w->signal = 0;
+        }
+    }
+
     bool pending = o->streams.running;
     ReleaseSemaphore(&o->lock);
     return pending;
@@ -68,7 +89,7 @@ bool closeIntelRenderOwner(struct IntelRenderOwner* o, unsigned polls)
 bool openIntelRenderOwner(struct IntelRenderOwner* o, struct IntelGraphics* hw,
     const struct IntelScanout* fb, struct BoardInfo* board, const struct IntelUploadBudget* budget, unsigned polls)
 {
-    if (!o || o->board || !hw || !hw->pci || !hw->device || !hw->exec || !fb || !board || !budget || !polls ||
+    if (!o || o->board || !hw || !hw->frequency || !hw->pci || !hw->device || !hw->exec || !fb || !board || !budget || !polls ||
         !board->AllocCardMem || !board->FreeCardMem || !fb->memory ||
         (void*)fb->memory != board->MemoryBase || fb->memory_size != board->MemorySize ||
         !bindIntelRcsRegisters(hw, &o->regs)) {
@@ -95,6 +116,7 @@ bool openIntelRenderOwner(struct IntelRenderOwner* o, struct IntelGraphics* hw,
         return false;
     }
     o->board = board;
+    o->hardware = hw;
     o->engine.power = &hw->power;
 
     struct IntelRcsRegion region;
@@ -159,17 +181,33 @@ static uint64_t recordDraw(struct IntelRenderOwner* o, struct IntelP96Target* ta
         return 0;
     }
 
+    struct IntelResourceGeneration* output = &target->generation;
+    if (target->color_image) {
+        const struct IntelRenderSurface* named = &target->color_image->image;
+        if (target->color_image->generation.kind != INTEL_RESOURCE_COLOR_IMAGE ||
+            target->color_image->mapping != (unsigned)index + INTEL_RENDER_PIXELS ||
+            target->color_image->levels != 1 || named->gpu_address != color.gpu_address ||
+            named->width != color.width || named->height != color.height || named->pitch != color.pitch ||
+            named->format != INTEL_RENDER_RGBA8 || named->format != color.format) {
+            return 0;
+        }
+        color = *named;
+        output = &target->color_image->generation;
+    }
+
     struct IntelDrawResources resources = {.program = &program->generation, .vertices = &vertices->generation,
-        .target = &target->generation, .texture_count = count};
+        .target = output, .texture_count = count};
     struct IntelTextureBinding bindings[16];
     for (unsigned i = 0; i < count; ++i) {
         const struct IntelP96Sampler* sampler = &samplers[i];
         struct IntelP96Texture* texture = sampler->texture;
-        if (!texture || texture->mapping != INTEL_RENDER_TEXELS) {
+        bool color_image = texture && texture->generation.kind == INTEL_RESOURCE_COLOR_IMAGE;
+        if (!texture || (color_image ? texture->mapping < INTEL_RENDER_PIXELS || texture->mapping >= w->map_count
+                                    : texture->mapping != INTEL_RENDER_TEXELS)) {
             return 0;
         }
         resources.textures[i] = &texture->generation;
-        bindings[i] = (struct IntelTextureBinding){texture->image, sampler->sampler, texture->mapping};
+        bindings[i] = (struct IntelTextureBinding){texture->image, sampler->sampler, texture->mapping, texture->levels, color_image};
     }
 
     struct IntelVertexDraw draw = *attributes;
@@ -287,12 +325,59 @@ bool finishIntelP96Draws(struct IntelRenderOwner* o, uint64_t ticket, unsigned p
     if (!flushIntelP96Draws(o)) {
         return queryIntelP96Draws(o, ticket) == INTEL_DRAW_RETIRED;
     }
-    while (polls--) {
-        advanceRenderer(o);
-        enum IntelDrawStatus status = queryIntelP96Draws(o, ticket);
-        if (status != INTEL_DRAW_QUEUED && status != INTEL_DRAW_SUBMITTED) {
-            return status == INTEL_DRAW_RETIRED;
-        }
+    advanceRenderer(o);
+    enum IntelDrawStatus status = queryIntelP96Draws(o, ticket);
+    if (!outstanding(status)) {
+        return status == INTEL_DRAW_RETIRED;
     }
-    return false;
+
+    struct IntelGraphics* card = o->hardware;
+    struct ExecBase* SysBase = card->exec;
+    struct IntelFenceWait timer = {0};
+    if (!beginIntelFenceWait(card, &timer)) {
+        /* A caller may exhaust its Exec signal bits. Its accepted submissions
+         * stay owned until the same hardware retirement check succeeds. */
+        ULONG start = intelFenceTime(card);
+        do {
+            advanceRenderer(o);
+            status = queryIntelP96Draws(o, ticket);
+        } while (outstanding(status) && intelFenceTime(card) - start < card->frequency);
+        return status == INTEL_DRAW_RETIRED;
+    }
+
+    ULONG signal = 1UL << timer.port->mp_SigBit;
+    struct IntelTicketWaiter waiter = {.task = FindTask(NULL), .ticket = ticket, .signal = signal};
+    ObtainSemaphore(&o->lock);
+    waiter.next = o->waiters;
+    o->waiters = &waiter;
+    uint64_t completed = o->streams.completed;
+    for (;;) {
+        status = statusIntelDraw(&o->streams, ticket);
+        if (!outstanding(status)) {
+            break;
+        }
+
+        /* The completion worker and timer both wake this caller. Recheck
+         * under the owner lock so an early signal cannot lose retirement. */
+        armIntelFenceWait(card, &timer, 1000000);
+        ReleaseSemaphore(&o->lock);
+        Wait(signal);
+        BOOL expired = CheckIO(&timer.timer.tr_node) != NULL;
+        stopIntelFenceTimer(card, &timer);
+        ObtainSemaphore(&o->lock);
+        status = statusIntelDraw(&o->streams, ticket);
+        if (expired && completed == o->streams.completed) {
+            break;
+        }
+        completed = o->streams.completed;
+    }
+
+    struct IntelTicketWaiter** link = &o->waiters;
+    while (*link != &waiter) {
+        link = &(*link)->next;
+    }
+    *link = waiter.next;
+    ReleaseSemaphore(&o->lock);
+    endIntelFenceWait(card, &timer);
+    return status == INTEL_DRAW_RETIRED;
 }
