@@ -1,6 +1,15 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "texture_binding.h"
 #include "render_memory.h"
+#include "mip_layout.h"
+
+static bool sampledView(const struct IntelTextureBinding* binding, uint8_t bytes[64])
+{
+    if (binding->levels > 1) {
+        return encodeIntelMipImage(&binding->image, binding->levels, bytes);
+    }
+    return encodeIntelSampledImage(&binding->image, bytes);
+}
 
 static bool fits(const struct IntelTextureHeap* heap, unsigned bytes, unsigned alignment)
 {
@@ -40,10 +49,12 @@ bool encodeIntelTextureBindings(const struct IntelTextureBinding* textures, unsi
             return false;
         }
         const struct IntelRcsMapping* map = &mappings[t->mapping];
-        if (map->writable || t->image.mocs_index != mocs || map->bytes < t->image.allocation_size ||
+        if (map->writable != t->color_image ||
+            (t->color_image && (t->levels != 1 || t->image.format != INTEL_RENDER_RGBA8)) ||
+            t->image.mocs_index != mocs || map->bytes < t->image.allocation_size ||
             t->image.gpu_address < map->address ||
             t->image.gpu_address - map->address > map->bytes - t->image.allocation_size ||
-            !encodeIntelSampledImage(&t->image, view) || !encodeIntelSampleState(&t->sampler, sampler)) {
+            t->sampler.last_level >= (t->levels ? t->levels : 1) || !sampledView(t, view) || !encodeIntelSampleState(&t->sampler, sampler)) {
             return false;
         }
     }
@@ -53,7 +64,7 @@ bool encodeIntelTextureBindings(const struct IntelTextureBinding* textures, unsi
     uint8_t* entries = surfaces.cpu + count * 64;
     storeOffset(entries, color_offset);
     for (unsigned i = 0; i < count; ++i) {
-        encodeIntelSampledImage(&textures[i].image, surfaces.cpu + i * 64);
+        sampledView(&textures[i], surfaces.cpu + i * 64);
         encodeIntelSampleState(&textures[i].sampler, samplers.cpu + i * 16);
         storeOffset(entries + (i + 1) * 4, surfaces.offset + i * 64);
     }

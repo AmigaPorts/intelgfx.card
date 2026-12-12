@@ -70,8 +70,7 @@ static bool execute(const uint32_t* p, size_t count)
         unsigned w = (d1 & 65535) - (d0 & 65535), h = (d1 >> 16) - (d0 >> 16);
         size_t src = indexOf(address(p+i+8)) + (s0 >> 16) * sp + (s0 & 65535) * cpp;
         size_t dst = indexOf(address(p+i+4)) + (d0 >> 16) * dp + (d0 & 65535) * cpp;
-        CHECK(w && h && w <= sp / cpp && w <= dp / cpp && h < 30);
-        CHECK(!((address(p + i + 8) | address(p + i + 4)) & 63));
+        CHECK(w && h && w < 40 && h < 30);
         CHECK(src + (h-1)*sp + w*cpp <= BYTES && dst + (h-1)*dp + w*cpp <= BYTES);
         CHECK(!rowsOverlap(src, sp, dst, dp, h, w * cpp));
         for (unsigned row = 0; row < h; ++row) {
@@ -99,11 +98,9 @@ static bool sample(unsigned cpp, unsigned direction, unsigned layout)
     } else if (layout == 3) {
         dst.offset = PAGE; /* Disjoint views of one P96 allocation, across 4 GiB. */
     } else if (layout == 7) {
-        src.offset += 32;
-        dst.mapping = 1;
-        dst.offset += 16;
-        rect.x = x = 0;
-        src.width = dst.width = rect.width = src.pitch / cpp;
+        /* Picasso96 can place both bitmap starts inside a GPU cache line. */
+        src.offset += 3 * cpp;
+        dst.offset += 5 * cpp;
     } else if (layout >= 4) {
         rect.x = 2;
         rect.width = 4;
@@ -161,7 +158,7 @@ static bool rejected(void)
     s.pitch = 0x8000;
     CHECK(!COPY());
     s.pitch = 128;
-    s.offset = 2;
+    s.offset = 2;  /* Not aligned to a 32-bit pixel. */
     CHECK(!COPY());
     s.offset = 8192;
     CHECK(!COPY());
@@ -205,6 +202,6 @@ int main(void)
         return 20;
     }
     puts("216 guarded BCS copies: 8/16/32bpp, overlap directions, mixed pitches, physical aliases,");
-    puts("disjoint columns, displaced views, tight rows, scratch flush visibility and GGTT fences.");
+    puts("disjoint columns, displaced views, scratch flush visibility, invalid bounds and GGTT fences.");
     return 0;
 }

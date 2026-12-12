@@ -5,6 +5,7 @@
 #include <libraries/pcitags.h>
 #define __NOLIBBASE__
 #include <proto/exec.h>
+#include <proto/timer.h>
 #include <proto/pcie.h>
 
 BOOL openIntelGraphics(struct IntelGraphics* card, struct ExecBase* exec, struct Library* PCIEBase,
@@ -48,12 +49,36 @@ BOOL openIntelGraphics(struct IntelGraphics* card, struct ExecBase* exec, struct
         closeIntelGraphics(card);
         return FALSE;
     }
+    struct ExecBase* SysBase = exec;
+    card->clock.tr_node.io_Message.mn_Length = sizeof(card->clock);
+    if (!OpenDevice(TIMERNAME, UNIT_MICROHZ, &card->clock.tr_node, 0)) {
+        struct Device* TimerBase = card->clock.tr_node.io_Device;
+        struct EClockVal now;
+        card->frequency = ReadEClock(&now);
+    }
     return TRUE;
+}
+
+ULONG intelFenceTime(struct IntelGraphics* card)
+{
+    if (!card || !card->frequency) {
+        return 0;
+    }
+    struct Device* TimerBase = card->clock.tr_node.io_Device;
+    struct EClockVal now;
+    ReadEClock(&now);
+    return now.ev_lo;
 }
 
 void closeIntelGraphics(struct IntelGraphics* card)
 {
     if (card && card->device) {
+        struct ExecBase* SysBase = card->exec;
+        if (card->clock.tr_node.io_Device && card->clock.tr_node.io_Device != (APTR)-1) {
+            CloseDevice(&card->clock.tr_node);
+            card->clock.tr_node.io_Device = NULL;
+            card->frequency = 0;
+        }
         struct Library* PCIEBase = card->pci;
         struct TagItem owner[] = {{PRM_BoardOwner, 0}, {TAG_DONE, 0}};
         SetBoardAttrsA(card->device, owner);

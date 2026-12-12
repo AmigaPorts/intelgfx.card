@@ -13,6 +13,7 @@ struct IntelBlitter {
     struct IntelRcsRegisters regs;
     struct IntelRcsMapping mappings[3];
     struct IntelRcsRegion batch;
+    struct IntelGraphics* hardware;
 };
 
 enum IntelBltCopyResult {

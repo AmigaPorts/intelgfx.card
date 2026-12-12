@@ -2,6 +2,9 @@
 #include "scanout.h"
 
 #include <stdint.h>
+#include <libraries/pcitags.h>
+#include "blitter_copy.h"
+#include "render_queue.h"
 #define __NOLIBBASE__
 #include <proto/pcie.h>
 
@@ -115,26 +118,71 @@ BOOL acquireIntelScanout(struct IntelGraphics* card, struct IntelScanout* state)
         return FALSE;
     }
 
-    /* Three native 32-bit pages provide room for triple buffering. Verify the
-     * backing page of every advertised byte through the GPU's own GGTT. */
-    ULONG pitch = (state->panel.width * 4UL + 63) & ~63UL;
-    uint64_t wanted = ((uint64_t)pitch * state->panel.height * 3 + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
-    if (wanted > data_size - start) {
-        wanted = (data_size - start) & ~(PAGE_SIZE - 1);
-    }
-    if (wanted < (uint64_t)pitch * state->panel.height ||
-        (uint64_t)aperture + start + wanted > UINT64_C(0x100000000)) {
+    ULONG aperture_bytes = 0;
+    struct TagItem tags[] = {
+        {PRM_MemorySize2, (ULONG)&aperture_bytes}, {TAG_DONE, 0}
+    };
+    if (GetBoardAttrsA(device, tags) != 1 || !aperture_bytes) {
         return FALSE;
     }
 
+    /* The host bridge also describes the protected audio/video memory at the
+     * upper end of stolen RAM. Both hardware limits apply. */
+    struct pci_dev* host = pci_find_class(0x060000, NULL);
+    if (!host || host->vendor != 0x8086 || host->bus != device->bus) {
+        return FALSE;
+    }
+    ULONG pavpc = pci_read_config_long(0x58, host);
+    if (pavpc == ~0UL) {
+        return FALSE;
+    }
+    if (pavpc & 1) {
+        ULONG base = pavpc & 0xfff00000UL;
+        if (base <= stolen) {
+            return FALSE;
+        }
+        if (base - stolen < data_size) {
+            data_size = base - stolen;
+        }
+    }
+    if (data_size > aperture_bytes) {
+        data_size = aperture_bytes;
+    }
+    if ((uint64_t)aperture + data_size > UINT64_C(0x100000000)) {
+        data_size = 0UL - aperture;
+    }
+
     ULONG first = (state->boot.surface & ~4095UL) / PAGE_SIZE;
-    ULONG last = (start + wanted) / PAGE_SIZE;
-    for (ULONG i = first; i < last; ++i) {
+    ULONG i = first;
+    for (; i < data_size / PAGE_SIZE; ++i) {
         ULONG physical;
         if (!readIntelGttPage(card, i, &physical) ||
             physical != stolen + i * PAGE_SIZE) {
-            return FALSE;
+            break;
         }
+    }
+    data_size = i * PAGE_SIZE;
+    if (data_size <= start) {
+        return FALSE;
+    }
+    ULONG available = data_size - (ULONG)start;
+    ULONG pitch = (state->panel.width * 4UL + 63) & ~63UL;
+    ULONG frame = (pitch * state->panel.height + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    /* Budget the blit engine's command queue, batch, page tables and one
+     * frame of scratch outside P96's allocation. Use the complete verified
+     * extent when estimating page tables, covering all advertised bytes. */
+    const struct IntelRcsMapping mappings[] = {
+        {0x10000, 0, PAGE_SIZE, false}, {0x200000, 0, frame, true},
+        {UINT64_C(1) << 32, 0, available, true}
+    };
+    ULONG tables = sizeIntelRcsTables(mappings, 3);
+    ULONG private_bytes = INTEL_BCS_QUEUE_BYTES + tables + PAGE_SIZE + frame;
+    ULONG wanted = available;
+    if (tables && private_bytes <= available && available - private_bytes >= frame) {
+        wanted -= private_bytes;
+    }
+    if (wanted < frame) {
+        return FALSE;
     }
 
     state->aperture = aperture;

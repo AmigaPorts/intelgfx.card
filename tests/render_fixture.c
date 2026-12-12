@@ -168,9 +168,11 @@ static bool qualifyTexture(struct IntelFixture* f, const struct IntelRcsRegion* 
     static const struct IntelVertexElement attr[]={{0, INTEL_VERTEX_FLOAT4},{16, INTEL_VERTEX_FLOAT2}};
     struct IntelVertexDraw draw={.address=f->maps[VERTICES].address, .size=72, .count=3, .stride=24,
         .mocs_index=limits->mocs_index,.elements=attr,.element_count=2,.x0=3,.y0=3,.x1=WIDTH-3,.y1=HEIGHT-3};
-    struct IntelTextureBinding tex={
-        {f->maps[TEXTURE].address+64,256,2,2,8,INTEL_RENDER_RGBA8,limits->mocs_index},
-        {INTEL_TEXTURE_REPEAT,INTEL_TEXTURE_REPEAT,false,false}, TEXTURE
+    struct IntelTextureBinding tex = {
+        .image = {f->maps[TEXTURE].address + 64, 256, 2, 2, 8, INTEL_RENDER_RGBA8, limits->mocs_index},
+        .sampler = {.u = INTEL_TEXTURE_REPEAT, .v = INTEL_TEXTURE_REPEAT},
+        .mapping = TEXTURE,
+        .levels = 1
     };
     static const uint32_t texels[]={0xff0000ff,0xff00ff00,0xff00ffff,0xffffffff};
     for (unsigned i=0;i<PAGE/4;++i) areas[TEXTURE].cpu[i]=GUARD_PIXEL;
@@ -344,7 +346,7 @@ static bool runOwnerFixture(struct IntelOwnerFixture* f, struct IntelGraphics* h
         page[i] = intelGpuWord((x >= 3 && x < WIDTH-3 && y >= 3 && y < HEIGHT-3) ? QUAD_PIXEL : GUARD_PIXEL);
     }
     f->image = (struct RenderInfo){.Memory=(void*)(page + TARGET_SKIP/4), .BytesPerRow=PITCH, .RGBFormat=RGBFB_R8G8B8A8};
-    f->target = (struct IntelP96Target){{INTEL_RESOURCE_TARGET,1,releaseOwnerGeneration},&f->image,WIDTH,HEIGHT};
+    f->target = (struct IntelP96Target){{INTEL_RESOURCE_TARGET,1,releaseOwnerGeneration},&f->image,WIDTH,HEIGHT,NULL};
     f->program = (struct IntelP96Program){{INTEL_RESOURCE_PROGRAM,1,releaseOwnerGeneration},
         {.vs={texture_vs,sizeof(texture_vs),2}, .ps8={texture_ps8,sizeof(texture_ps8),4},
         .ps16={texture_ps16,sizeof(texture_ps16),6}, .vs_read_length=1, .vue_slots=3,
@@ -354,10 +356,17 @@ static bool runOwnerFixture(struct IntelOwnerFixture* f, struct IntelGraphics* h
     }
     f->vertices = (struct IntelP96Vertices){{INTEL_RESOURCE_VERTICES,1,releaseOwnerGeneration},
         o->workspace.maps[INTEL_RENDER_VERTICES].address,72};
-    f->texture = (struct IntelP96Texture){{INTEL_RESOURCE_TEXTURE,1,releaseOwnerGeneration},
-        {o->workspace.maps[INTEL_RENDER_TEXELS].address+64,256,2,2,8,INTEL_RENDER_RGBA8,o->limits.mocs_index},
-        INTEL_RENDER_TEXELS};
-    struct IntelP96Sampler sampler={&f->texture,{INTEL_TEXTURE_REPEAT,INTEL_TEXTURE_REPEAT,false,false}};
+    f->texture = (struct IntelP96Texture){
+        .generation = {INTEL_RESOURCE_TEXTURE, 1, releaseOwnerGeneration},
+        .image = {o->workspace.maps[INTEL_RENDER_TEXELS].address + 64, 256, 2, 2, 8,
+            INTEL_RENDER_RGBA8, o->limits.mocs_index},
+        .mapping = INTEL_RENDER_TEXELS,
+        .levels = 1
+    };
+    struct IntelP96Sampler sampler = {
+        .texture = &f->texture,
+        .sampler = {.u = INTEL_TEXTURE_REPEAT, .v = INTEL_TEXTURE_REPEAT}
+    };
     volatile uint32_t* texels=o->workspace.storage[INTEL_RENDER_TEXELS].cpu;
     for (unsigned i=0;i<1024;++i) texels[i]=GUARD_PIXEL;
     static const uint32_t tex[] = {0xff0000ff,0xff00ff00,0xff00ffff,0xffffffff};

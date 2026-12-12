@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "blitter.h"
+#include "fence_wait.h"
 #include <boardinfo.h>
 #define __NOLIBBASE__
 #include <proto/exec.h>
@@ -63,17 +64,43 @@ enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct R
     // Direct-access bitmap owners may immediately read or reuse these pixels.
     // Wait for the final cache flush and context retirement. After submission
     // an overlapping move cannot safely be repeated through the default vector.
-    if (submitted) {
+    if (submitted && pollIntelBcsQueue(&blitter->queue, &blitter->regs, 32)) {
+        result = INTEL_BLT_COPY_RETIRED;
+    } else if (submitted) {
+        struct IntelGraphics* card = blitter->hardware;
+        struct IntelFenceWait wait = {0};
+        ULONG last_progress = intelFenceTime(card);
+        ULONG head = blitter->regs.read(blitter->regs.owner, 0x22034);
+        bool try_wait = true;
         for (;;) {
-            if (pollIntelBcsQueue(&blitter->queue, &blitter->regs, POLLS)) {
+            if (pollIntelBcsQueue(&blitter->queue, &blitter->regs, 32)) {
                 result = INTEL_BLT_COPY_RETIRED;
                 break;
             }
+            ULONG now = intelFenceTime(card);
+            ULONG next = blitter->regs.read(blitter->regs.owner, 0x22034);
+            if (head != next) {
+                last_progress = now;
+                head = next;
+            }
+            if (now - last_progress < card->frequency) {
+                if (try_wait) {
+                    beginIntelFenceWait(card, &wait);
+                    try_wait = false;
+                }
+                if (wait.port) {
+                    armIntelFenceWait(card, &wait, 1000);
+                    WaitIO(&wait.timer.tr_node);
+                }
+                continue;
+            }
+
             if (cancelIntelBcsCopy(&blitter->engine, POLLS)) {
                 result = INTEL_BLT_COPY_ABORTED;
                 break;
             }
         }
+        endIntelFenceWait(card, &wait);
         if (!blitter->queue.enabled) {
             closeIntelBcsEngine(&blitter->engine, POLLS);
         }
@@ -107,7 +134,7 @@ void installIntelBlitter(struct IntelBlitter* b, struct IntelGraphics* hardware,
 {
     struct Library* PCIEBase = hardware->pci;
     uint16_t command = pci_read_config_word(4, hardware->device);
-    if (board->CardData[1] || !board->BlitRectDefault || !board->BlitRectNoMaskCompleteDefault ||
+    if (!hardware->frequency || board->CardData[1] || !board->BlitRectDefault || !board->BlitRectNoMaskCompleteDefault ||
         (command & 6) != 6 || command == 0xffff || !bindIntelRcsRegisters(hardware, &b->regs)) {
         return;
     }
@@ -156,6 +183,7 @@ void installIntelBlitter(struct IntelBlitter* b, struct IntelGraphics* hardware,
     b->mappings[COMMAND].physical = b->batch.physical;
     b->mappings[SCRATCH].physical = b->batch.physical + PAGE;
     b->mappings[SCRATCH].bytes = bytes - overhead;
+    b->hardware = hardware;
     b->engine.power = &hardware->power;
     if (!initIntelBcsQueue(&b->queue, &area, &table, b->mappings, NMAPS, 1) ||
         !openIntelBcsEngine(&b->engine, &b->queue, &b->regs, POLLS)) {

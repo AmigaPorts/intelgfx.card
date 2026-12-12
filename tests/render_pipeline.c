@@ -85,6 +85,21 @@ int testIntelColorPipeline(void)
     CHECK(BUILD(256,134) && bytes == 192 && count == 134);
     CHECK(intelGpuWord(ps[6]) == 0x1f800002 && intelGpuWord(ps[7]) == 0x60000 &&
         intelGpuWord(ps[3]) == 0x40000 && intelGpuWord(psx[1]) == 0x80000000);
+    /* Six VF attributes need two rows even if VS writes just header and
+     * position. Each row is 64 bytes; 128 KiB holds 1024 such entries. */
+    p.vue_slots = 2;
+    p.vertex_element_count = 6;
+    CHECK(BUILD(256,134));
+    CHECK(intelGpuWord(urb[1]) == 0x08010400);
+    p.vertex_element_count = 0;
+    p.vs_read_offset = 2;
+    p.vs_read_length = 1;
+    CHECK(BUILD(256,134));
+    CHECK(intelGpuWord(urb[1]) == 0x08010400);
+    p.vs_read_offset = 0;
+    CHECK(BUILD(256,134));
+    CHECK(intelGpuWord(urb[1]) == 0x08000740);
+    puts("URB input/output allocation limits passed");
     p.ps16 = (struct IntelEuKernel){0};
     CHECK(!BUILD(256,134));
     puts("Gen9 linked VS/PS layout, native dispatch, VUE, bounds and rejected-state guards passed");

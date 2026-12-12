@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "render_pipeline.h"
 #include "render_memory.h"
+#include "depth_state.h"
 
 /* Kaby Lake PRM, vol. 2a and vol. 7: URB allocations, VS/PS dispatch,
  * variable pixel dispatch's KSP selection, setup barycentrics and raster.
@@ -30,10 +31,16 @@ static bool optionalKernel(const struct IntelEuKernel* k)
     return validKernel(k, 128) || (!k->code && !k->size && !k->first_grf);
 }
 
-bool buildIntelColorPipeline(const struct IntelLinkedColor* p, const struct IntelUrbLimits* l,
+bool buildIntelRasterPipeline(const struct IntelLinkedColor* p, const struct IntelUrbLimits* l,
     uint64_t heap_offset, volatile uint8_t* instructions, size_t instruction_capacity,
-    uint32_t* words, size_t word_capacity, size_t* instruction_bytes, size_t* word_count)
+    uint32_t* words, size_t word_capacity, size_t* instruction_bytes, size_t* word_count, const struct IntelRasterOptions* raster,
+    unsigned vertex_elements)
 {
+    uint32_t depth[4];
+    if (raster && !encodeIntelDepthState(&raster->tests, depth, 4)) {
+        return false;
+    }
+
     /* VS+PS only, all other programmable stages explicitly disabled. */
     enum { WORDS = 8+22+9+9+4+11+10+5+4+4+5+6+11+2+12+2+2+4+2+2 };
     _Static_assert(WORDS == INTEL_COLOR_PIPELINE_WORDS, "Gen9 linked stage length");
@@ -59,7 +66,22 @@ bool buildIntelColorPipeline(const struct IntelLinkedColor* p, const struct Inte
         }
     }
 
-    unsigned entry_rows = (p->vue_slots + 3U) / 4U; /* 64-byte VUE rows */
+    /* VF writes 16 bytes per element. VS reads and rewrites that same URB
+     * entry. KBL PRM 3DSTATE_URB_VS requires room for both layouts. */
+    unsigned slots = p->vue_slots;
+    if (vertex_elements > 32) {
+        return false;
+    }
+    if (vertex_elements > slots) {
+        slots = vertex_elements;
+    }
+    if (p->vs_read_length) {
+        unsigned read_slots = 2U * (p->vs_read_offset + p->vs_read_length);
+        if (read_slots > slots) {
+            slots = read_slots;
+        }
+    }
+    unsigned entry_rows = (slots + 3U) / 4U;
     unsigned entries = l->size / (entry_rows * 64);
     if (entries > l->max_entries) {
         entries = l->max_entries;
@@ -131,8 +153,15 @@ bool buildIntelColorPipeline(const struct IntelLinkedColor* p, const struct Inte
     w[1] = intelGpuWord(0x00080402);
     w[3] = intelGpuWord(0x4c004808);
     w = next;
-    next = packet(w, 0x7850, 5); /* RASTER: scissor, near/far clip, solid fill, culling disabled */
-    w[1] = intelGpuWord(0x04010003);
+    next = packet(w, 0x7850, 5); /* RASTER: scissor, near/far clip, solid fill and face orientation. */
+    /* Gen9 CULLMODE is BOTH=0, NONE=1, FRONT=2, BACK=3. */
+    unsigned cull = 1;
+    if (raster && raster->cull_front) {
+        cull = raster->cull_back ? 0 : 2;
+    } else if (raster && raster->cull_back) {
+        cull = 3;
+    }
+    w[1] = intelGpuWord(0x04000003U | (cull << 16) | (raster && raster->front_ccw ? 1U << 21 : 0U));
     w = next;
 
     next = packet(w, 0x781f, 6); /* SBE: source span in VUE pairs, explicit input assignment */
@@ -168,11 +197,21 @@ bool buildIntelColorPipeline(const struct IntelLinkedColor* p, const struct Inte
         (p->kills_pixel ? 1U << 28 : 0U) | (p->source_depth ? 1U << 24 : 0U) |
         (p->source_w ? 1U << 23 : 0U));
     w = next;
-    next = packet(w, 0x784d, 2); /* PS_BLEND: writable RT, blending disabled */
-    w[1] = intelGpuWord(1U << 30);
+    next = packet(w, 0x784d, 2); /* PS_BLEND shares factors with BLEND_STATE_ENTRY. */
+    uint32_t ps_blend = !raster || raster->color_mask ? 1U << 30 : 0;
+    if (raster) {
+        ps_blend |= raster->blend.ps;
+    }
+    w[1] = intelGpuWord(ps_blend);
     w = next;
     next = packet(w, 0x784e, 4); /* WM_DEPTH_STENCIL: all tests and writes off */
-    w[1] = intelGpuWord(0x00100120);
+    if (raster) {
+        for (unsigned i = 0; i < 4; ++i) {
+            w[i] = depth[i];
+        }
+    } else {
+        w[1] = intelGpuWord(0x00100120);
+    }
     w = packet(next, 0x780d, 2); /* MULTISAMPLE: one sample */
     next = packet(w, 0x7818, 2);
     w[1] = intelGpuWord(0xffff);
@@ -180,4 +219,12 @@ bool buildIntelColorPipeline(const struct IntelLinkedColor* p, const struct Inte
     *instruction_bytes = (size_t)used;
     *word_count = next - words;
     return true;
+}
+
+bool buildIntelColorPipeline(const struct IntelLinkedColor* program, const struct IntelUrbLimits* limits,
+    uint64_t heap_offset, volatile uint8_t* instructions, size_t instruction_capacity,
+    uint32_t* words, size_t word_capacity, size_t* instruction_bytes, size_t* word_count)
+{
+    return buildIntelRasterPipeline(program, limits, heap_offset, instructions, instruction_capacity,
+        words, word_capacity, instruction_bytes, word_count, NULL, program ? program->vertex_element_count : 0);
 }

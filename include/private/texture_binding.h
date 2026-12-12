@@ -8,7 +8,8 @@
 struct IntelTextureBinding {
     struct IntelRenderSurface image;
     struct IntelSampleState sampler;
-    unsigned mapping;
+    unsigned mapping, levels;
+    bool color_image;
 };
 
 /* Storage spans in their respective STATE_BASE_ADDRESS heaps. Commands and

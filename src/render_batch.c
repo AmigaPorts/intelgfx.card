@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "render_batch.h"
 #include "render_memory.h"
+#include "depth_state.h"
+#include "depth_attachment.h"
 #include "render_constants.h"
 #include <intelgfx/program.h>
 
 enum { PAGE = 4096, SURFACE = PAGE, DYNAMIC = 2 * PAGE, INSTRUCTIONS = 3 * PAGE };
+enum { MASKED_BLEND = 1024 }; /* 64-byte aligned, beyond all samplers in the dynamic-state page. */
 enum { VS_CONST_SURFACE = 2048, PS_CONST_SURFACE = 2112, VS_CONST_TABLE = 2176 };
 
 struct ConstantState {
@@ -159,7 +162,9 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
         b->upload.bytes < batch->bytes || !b->upload.cpu || ((uintptr_t)b->upload.cpu & 3) ||
         (b->upload.ggtt & (PAGE - 1)) || (uint64_t)b->upload.ggtt + batch->bytes > (UINT64_C(1) << 32) ||
         !contains(color, target->gpu_address, target->allocation_size) ||
-        !contains(vertices, draw->address, draw->size) || draw->x1 > target->width || draw->y1 > target->height ||
+        !contains(vertices, draw->address, draw->size) ||
+        (draw->index_count && (!draw->index_width || draw->index_count > UINT32_MAX / draw->index_width ||
+            !contains(vertices, draw->index_address, draw->index_count * draw->index_width))) || draw->x1 > target->width || draw->y1 > target->height ||
         limits->mocs_index != queue->uncached_mocs || limits->start < 32768 ||
         (uint64_t)limits->start + limits->size > 384 * 1024 ||
         draw->mocs_index != limits->mocs_index || target->mocs_index != limits->mocs_index) {
@@ -186,8 +191,24 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
     if (b->texture_count) {
         for (unsigned i = 0; i < b->texture_count; ++i) {
             unsigned map = b->textures[i].mapping;
-            if (map == b->batch || map == queue->state_mapping) {
+            if (map >= queue->mapping_count || map == b->batch || map == b->sync || map == queue->state_mapping) {
                 return 0;
+            }
+
+            const struct IntelTextureBinding* binding = &b->textures[i];
+            const struct IntelRcsMapping* source = &queue->mappings[map];
+            if (binding->color_image) {
+                if (!contains(source, binding->image.gpu_address, binding->image.allocation_size)) {
+                    return 0;
+                }
+                /* Distinct virtual addresses may alias the same physical aperture.
+                 * Multiple disjoint allocations in a single mapping are valid. */
+                uint64_t input = source->physical + (binding->image.gpu_address - source->address);
+                uint64_t output = color->physical + (target->gpu_address - color->address);
+                if (input < output ? output - input < binding->image.allocation_size
+                                   : input - output < target->allocation_size) {
+                    return 0;
+                }
             }
         }
         if (!encodeIntelTextureBindings(b->textures, b->texture_count, queue->mappings, queue->mapping_count,
@@ -210,7 +231,13 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
     /* At most 60 words of selection/flushes, 134 shader, 14 pointers, 9 sample-pattern, 21
      * depth, 183 vertex, and one terminator. Validate vertices before any
      * write to the card allocation, including the shader upload. */
-    uint32_t words[432] = {0};
+    const bool separate = draw->separate_clear_passes;
+    enum { SECOND_PASS_WORDS = 6 + 21 + 4 + 2 + 2 + 7 };
+    if (separate && (!draw->raster || !draw->depth_attachment || b->texture_count ||
+            draw->index_count || draw->primitive != INTEL_DRAW_TRIANGLES || draw->count != 3)) {
+        return 0;
+    }
+    uint32_t words[432 + SECOND_PASS_WORDS] = {0};
     uint32_t* w = selectHeaps(words, batch, constants.instruction_bytes, limits->mocs_index, sync->address);
     uint32_t* shader = w;
     const size_t stages = INTEL_COLOR_PIPELINE_WORDS;
@@ -232,17 +259,94 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
     *w++ = intelGpuWord(sizeof(state.dynamic) | 1);
     w[0] = intelGpuWord(0x791c0007); /* SAMPLE_PATTERN: sole sample at the pixel center */
     w[8] = intelGpuWord(0x00880000);
-    w = nullDepth(w + 9, limits->mocs_index);
-    size_t vertices_used = encodeIntelVertexDraw(draw, w, sizeof(words) / sizeof(*words) - (w - words) - 1);
+    w += 9;
+    if (draw->depth_attachment && !separate) {
+        const struct IntelDepthAttachment* zs = draw->depth_attachment;
+        if (!encodeIntelDepthStencil(target->width, target->height, limits->mocs_index,
+                zs->depth, zs->stencil, w, 21)) {
+            return 0;
+        }
+        w += 21;
+    } else {
+        w = nullDepth(w, limits->mocs_index);
+    }
+
+    if (draw->raster) {
+        const struct IntelRasterOptions* raster = draw->raster;
+        if (raster->has_viewport) {
+            union { float f; uint32_t u; } sx, sy, tx, ty, x0, x1, y0, y1;
+            sx.f = (float)raster->viewport_width * 0.5f;
+            sy.f = (float)raster->viewport_height * (flip_y ? -0.5f : 0.5f);
+            tx.f = (float)raster->viewport_x + sx.f;
+            ty.f = flip_y ? (float)target->height - (float)raster->viewport_y + sy.f :
+                (float)raster->viewport_y + sy.f;
+            x0.f = tx.f - sx.f;
+            x1.f = tx.f + sx.f - 1.0f;
+            y0.f = ty.f + (flip_y ? sy.f : -sy.f);
+            y1.f = ty.f + (flip_y ? -sy.f : sy.f) - 1.0f;
+            state.dynamic[0] = intelGpuWord(sx.u);
+            state.dynamic[1] = intelGpuWord(sy.u);
+            state.dynamic[3] = intelGpuWord(tx.u);
+            state.dynamic[4] = intelGpuWord(ty.u);
+            state.dynamic[12] = intelGpuWord(x0.u);
+            state.dynamic[13] = intelGpuWord(x1.u);
+            state.dynamic[14] = intelGpuWord(y0.u);
+            state.dynamic[15] = intelGpuWord(y1.u);
+        }
+        state.dynamic[32] |= intelGpuWord(raster->blend.header);
+        state.dynamic[33] |= intelGpuWord(raster->blend.entry);
+        unsigned mask = (~raster->color_mask) & 15;
+        state.dynamic[33] |= intelGpuWord((mask & 10U) | ((mask & 1U) << 2) | ((mask & 4U) >> 2));
+        union { float f; uint32_t u; } scale, bias;
+        scale.f = (raster->depth_far - raster->depth_near) * 0.5f;
+        bias.f = (raster->depth_far + raster->depth_near) * 0.5f;
+        state.dynamic[2] = intelGpuWord(scale.u);
+        state.dynamic[5] = intelGpuWord(bias.u);
+    }
+    size_t available = sizeof(words) / sizeof(*words) - (w - words) - 1;
+    size_t vertices_used = encodeIntelVertexDraw(draw, w, available - (separate ? SECOND_PASS_WORDS : 0));
     if (!vertices_used) {
         return 0;
     }
     w += vertices_used;
+    struct IntelRasterOptions color_raster;
+    const struct IntelRasterOptions* first = draw->raster;
+
+    if (separate) {
+        const struct IntelDepthAttachment* zs = draw->depth_attachment;
+        const uint32_t* primitive = w - 7;
+        if (primitive[0] != intelGpuWord(0x7b000005)) {
+            return 0;
+        }
+        /* The first primitive owns only the color target. Flush it before
+         * binding the depth/stencil target for the same covered samples. */
+        color_raster = *draw->raster;
+        color_raster.tests = (struct IntelDepthState){0};
+        first = &color_raster;
+
+        w = pipeControl(w, 0x00101021, 0);
+        if (!encodeIntelDepthStencil(target->width, target->height, limits->mocs_index,
+                zs->depth, zs->stencil, w, 21)) {
+            return 0;
+        }
+        w += 21;
+        if (!encodeIntelDepthState(&draw->raster->tests, w, 4)) {
+            return 0;
+        }
+        w += 4;
+        *w++ = intelGpuWord(0x78240000); /* 3DSTATE_BLEND_STATE_POINTERS */
+        *w++ = intelGpuWord(MASKED_BLEND | 1);
+        *w++ = intelGpuWord(0x784d0000); /* 3DSTATE_PS_BLEND: no writable color targets */
+        *w++ = 0;
+        for (unsigned i = 0; i < 7; ++i) {
+            *w++ = primitive[i];
+        }
+    }
     *w++ = intelGpuWord(0x05000000);
 
     size_t instruction_bytes, stage_words;
-    if (!buildIntelColorPipeline(program, limits, 0, (volatile uint8_t*)b->upload.cpu + INSTRUCTIONS,
-            constants.instruction_bytes, shader, stages, &instruction_bytes, &stage_words)) {
+    if (!buildIntelRasterPipeline(program, limits, 0, (volatile uint8_t*)b->upload.cpu + INSTRUCTIONS,
+            constants.instruction_bytes, shader, stages, &instruction_bytes, &stage_words, first, draw->element_count)) {
         return 0;
     }
 
@@ -251,6 +355,12 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
     }
     for (unsigned i = 0; i < sizeof(state.dynamic) / sizeof(*state.dynamic); ++i) {
         b->upload.cpu[DYNAMIC / 4 + i] = state.dynamic[i];
+    }
+    if (separate) {
+        volatile uint32_t* masked = b->upload.cpu + (DYNAMIC + MASKED_BLEND) / 4;
+        masked[0] = state.dynamic[32];
+        masked[1] = state.dynamic[33] | intelGpuWord(15);
+        masked[2] = state.dynamic[34];
     }
     if (use_ps_table) {
         for (unsigned i = 0; i < view_words; ++i) {
@@ -261,11 +371,11 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
         }
     }
     uploadConstants(&constants, b);
-    /* COLOR_CALC_STATE, no alpha test or blend constants. */
     volatile uint32_t* cc = b->upload.cpu + (DYNAMIC + sizeof(state.dynamic)) / 4;
     cc[0] = intelGpuWord(1);
-    for (unsigned i = 1; i < 6; ++i) {
-        cc[i] = 0;
+    cc[1] = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        cc[2 + i] = draw->raster ? intelGpuWord(draw->raster->blend.constant[i]) : 0;
     }
     for (unsigned i = 0; i < (unsigned)(w - words); ++i) {
         b->upload.cpu[i] = words[i];

@@ -7,4 +7,5 @@
 ==public
 ==include <intelgfx/render.h>
 const struct Intel3DInterface *GetIntel3DInterface(ULONG version) (D0)
+LONG IntelTrialRegistration(struct Library *registry,APTR memory,ULONG add) (A0,A1,D0)
 ==end

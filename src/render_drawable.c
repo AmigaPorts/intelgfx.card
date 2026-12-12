@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "render_drawable.h"
+#include "mip_layout.h"
 
 bool describeIntelDrawable(uintptr_t board_cpu, uint64_t board_physical, uint32_t board_bytes,
     uintptr_t memory, uint32_t pitch, unsigned width, unsigned height, enum IntelRenderFormat format,
@@ -87,4 +88,29 @@ int bindIntelP96Drawable(const struct IntelP96Aperture* a, uintptr_t memory, uin
         }
     }
     return -1;
+}
+
+int bindIntelP96ColorImage(const struct IntelP96Aperture* aperture, uintptr_t memory, uint32_t bytes,
+    unsigned width, unsigned height, unsigned mocs, struct IntelRenderSurface* image)
+{
+    struct IntelMipLayout layout;
+    if (!image || (memory & 63) || !intelMipLayout(width, height, 1, &layout) || bytes < layout.bytes) {
+        return -1;
+    }
+
+    struct IntelRenderSurface surface;
+    int index = bindIntelP96Drawable(aperture, memory, layout.pitch, width, height,
+        INTEL_RENDER_RGBA8, mocs, &surface);
+    if (index < 0) {
+        return -1;
+    }
+
+    const struct IntelRcsMapping* map = &aperture->pixels[index];
+    if (layout.bytes > map->bytes || surface.gpu_address - map->address > map->bytes - layout.bytes) {
+        return -1;
+    }
+
+    surface.allocation_size = layout.bytes;
+    *image = surface;
+    return index;
 }

@@ -33,13 +33,22 @@ size_t encodeIntelVertexDraw(const struct IntelVertexDraw* draw, uint32_t* words
     /* Drawing rectangle (4), topology (2), buffer (5), element header (1),
      * system-value disables (2), strip-cut control (2), primitive (7).
      * Each attribute adds two element words and three instancing words. */
-    size_t needed = 23 + 5 * draw->element_count;
+    size_t needed = 23 + 5 * draw->element_count + (draw->index_count ? 5 : 0);
     if (capacity < needed) {
         return 0;
     }
     uint64_t last = (uint64_t)draw->first + draw->count - 1;
     if (last > UINT32_MAX) {
         return 0;
+    }
+    if (draw->index_count) {
+        if (draw->index_width != 1 && draw->index_width != 2 && draw->index_width != 4) return 0;
+        uint64_t size = (uint64_t)draw->index_count * draw->index_width;
+        if (last >= draw->index_count || size > UINT32_MAX || (draw->index_address & 3) ||
+            draw->index_address >= (UINT64_C(1) << 47) || size > (UINT64_C(1) << 47) - draw->index_address) {
+            return 0;
+        }
+        last = draw->maximum_index;
     }
     for (unsigned i = 0; i < draw->element_count; ++i) {
         const struct IntelVertexElement* element = &draw->elements[i];
@@ -78,8 +87,15 @@ size_t encodeIntelVertexDraw(const struct IntelVertexDraw* draw, uint32_t* words
     words[n++] = 0;
     words[n++] = intelGpuWord(0x780c0000); /* 3DSTATE_VF */
     words[n++] = 0;
+    if (draw->index_count) {
+        words[n++] = intelGpuWord(0x780a0003); /* 3DSTATE_INDEX_BUFFER */
+        words[n++] = intelGpuWord((draw->index_width >> 1) << 8 | (unsigned)draw->mocs_index << 1);
+        words[n++] = intelGpuWord((uint32_t)draw->index_address);
+        words[n++] = intelGpuWord(draw->index_address >> 32);
+        words[n++] = intelGpuWord(draw->index_count * draw->index_width);
+    }
     words[n++] = intelGpuWord(0x7b000005); /* 3DPRIMITIVE */
-    words[n++] = 0;
+    words[n++] = intelGpuWord(draw->index_count ? 1U << 8 : 0);
     words[n++] = intelGpuWord(draw->count);
     words[n++] = intelGpuWord(draw->first);
     words[n++] = intelGpuWord(1);

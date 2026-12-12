@@ -23,6 +23,11 @@ enum IntelDrawPrimitive {
 struct IntelVertexDraw {
     uint64_t address;
     uint32_t size, first, count;
+    /* Validated and retained with the vertex allocation. Index elements are stored
+     * in native little-endian byte, word or dword format. */
+    uint64_t index_address;
+    uint32_t index_count, maximum_index;
+    uint8_t index_width;
     uint16_t stride;
     uint8_t mocs_index;
     enum IntelDrawPrimitive primitive;
@@ -30,6 +35,9 @@ struct IntelVertexDraw {
     unsigned element_count;
     /* Half-open drawing rectangle in the render target's pixel coordinates. */
     unsigned x0, y0, x1, y1;
+    const struct IntelRasterOptions* raster;
+    const struct IntelDepthAttachment* depth_attachment;
+    bool separate_clear_passes;
 };
 
 /* Append native VF and 3DPRIMITIVE commands after the caller has bound its
