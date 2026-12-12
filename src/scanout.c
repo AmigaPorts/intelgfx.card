@@ -2,6 +2,9 @@
 #include "scanout.h"
 
 #include <stdint.h>
+#include <libraries/pcitags.h>
+#include "blitter_copy.h"
+#include "render_queue.h"
 #define __NOLIBBASE__
 #include <proto/pcie.h>
 
@@ -75,6 +78,9 @@ static BOOL snapshot(struct IntelGraphics* card, struct IntelScanout* state)
             return FALSE;
         }
     }
+    /* Changing the legacy palette is sufficient only in 8-bit gamma mode.
+     * Leave a firmware-calibrated precision palette in its original mode. */
+    state->indexed_supported = readIntelDisplay(card, 0x4a480 + state->panel.pipe * 0x800, &value) && !(value & 3);
     return TRUE;
 }
 
@@ -112,28 +118,76 @@ BOOL acquireIntelScanout(struct IntelGraphics* card, struct IntelScanout* state)
         return FALSE;
     }
 
-    /* Three native 32-bit pages provide room for triple buffering. Verify the
-     * backing page of every advertised byte through the GPU's own GGTT. */
-    ULONG pitch = (state->panel.width * 4UL + 63) & ~63UL;
-    uint64_t wanted = ((uint64_t)pitch * state->panel.height * 3 + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
-    if (wanted > data_size - start) {
-        wanted = (data_size - start) & ~(PAGE_SIZE - 1);
-    }
-    if (wanted < (uint64_t)pitch * state->panel.height ||
-        (uint64_t)aperture + start + wanted > UINT64_C(0x100000000)) {
+    ULONG aperture_bytes = 0;
+    struct TagItem tags[] = {
+        {PRM_MemorySize2, (ULONG)&aperture_bytes}, {TAG_DONE, 0}
+    };
+    if (GetBoardAttrsA(device, tags) != 1 || !aperture_bytes) {
         return FALSE;
     }
 
+    /* The host bridge also describes the protected audio/video memory at the
+     * upper end of stolen RAM. Both hardware limits apply. */
+    struct pci_dev* host = pci_find_class(0x060000, NULL);
+    if (!host || host->vendor != 0x8086 || host->bus != device->bus) {
+        return FALSE;
+    }
+    ULONG pavpc = pci_read_config_long(0x58, host);
+    if (pavpc == ~0UL) {
+        return FALSE;
+    }
+    if (pavpc & 1) {
+        ULONG base = pavpc & 0xfff00000UL;
+        if (base <= stolen) {
+            return FALSE;
+        }
+        if (base - stolen < data_size) {
+            data_size = base - stolen;
+        }
+    }
+    if (data_size > aperture_bytes) {
+        data_size = aperture_bytes;
+    }
+    if ((uint64_t)aperture + data_size > UINT64_C(0x100000000)) {
+        data_size = 0UL - aperture;
+    }
+
     ULONG first = (state->boot.surface & ~4095UL) / PAGE_SIZE;
-    ULONG last = (start + wanted) / PAGE_SIZE;
-    for (ULONG i = first; i < last; ++i) {
+    ULONG i = first;
+    for (; i < data_size / PAGE_SIZE; ++i) {
         ULONG physical;
         if (!readIntelGttPage(card, i, &physical) ||
             physical != stolen + i * PAGE_SIZE) {
-            return FALSE;
+            break;
         }
     }
+    data_size = i * PAGE_SIZE;
+    if (data_size <= start) {
+        return FALSE;
+    }
+    ULONG available = data_size - (ULONG)start;
+    ULONG pitch = (state->panel.width * 4UL + 63) & ~63UL;
+    ULONG frame = (pitch * state->panel.height + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    /* Budget the blit engine's command queue, batch, page tables and one
+     * frame of scratch outside P96's allocation. Use the complete verified
+     * extent when estimating page tables, covering all advertised bytes. */
+    const struct IntelRcsMapping mappings[] = {
+        {0x10000, 0, PAGE_SIZE, false}, {0x200000, 0, frame, true},
+        {UINT64_C(1) << 32, 0, available, true}
+    };
+    ULONG tables = sizeIntelRcsTables(mappings, 3);
+    ULONG private_bytes = INTEL_BCS_QUEUE_BYTES + tables + PAGE_SIZE + frame;
+    ULONG wanted = available;
+    if (tables && private_bytes <= available && available - private_bytes >= frame) {
+        wanted -= private_bytes;
+    }
+    if (wanted < frame) {
+        return FALSE;
+    }
 
+    state->aperture = aperture;
+    state->stolen = stolen;
+    state->data_size = data_size;
     state->gpu_base = (ULONG)start;
     state->memory_size = (ULONG)wanted;
     state->memory = ObtainPCIRegion(device, aperture + state->gpu_base, state->memory_size);
@@ -172,10 +226,42 @@ static void setScalers(struct IntelGraphics* card, const struct IntelScanout* st
     }
 }
 
-BOOL programIntelScanout(struct IntelGraphics* card, struct IntelScanout* state, ULONG offset,
-    UWORD pitch, UWORD width, UWORD height, UWORD bytes)
+static ULONG paletteBase(const struct IntelScanout* state)
 {
-    if (!state->memory || !pitch || (pitch & 63) || (bytes != 2 && bytes != 4) ||
+    return 0x4a000 + state->panel.pipe * 0x800;
+}
+
+void setIntelPalette(struct IntelGraphics* card, const struct IntelScanout* state,
+    UWORD first, UWORD count, const UBYTE* palette)
+{
+    if (!state->indexed_active || first >= 256 || !palette) {
+        return;
+    }
+
+    ULONG base = paletteBase(state);
+    for (unsigned i = first; i < (unsigned)first + count && i < 256; ++i) {
+        const UBYTE* color = palette + 3 * i;
+        ULONG entry = (ULONG)color[0] << 16 | (ULONG)color[1] << 8 | color[2];
+        writeIntelDisplay(card, base + i * 4, entry);
+    }
+}
+
+static void restorePalette(struct IntelGraphics* card, struct IntelScanout* state)
+{
+    if (state->indexed_active) {
+        ULONG base = paletteBase(state);
+        for (unsigned i = 0; i < 256; ++i) {
+            writeIntelDisplay(card, base + i * 4, state->saved_palette[i]);
+        }
+        state->indexed_active = FALSE;
+    }
+}
+
+BOOL programIntelScanout(struct IntelGraphics* card, struct IntelScanout* state, ULONG offset,
+    UWORD pitch, UWORD width, UWORD height, UWORD bytes, const UBYTE* palette)
+{
+    if (!state->memory || !pitch || (pitch & 63) || (bytes != 1 && bytes != 2 && bytes != 4) ||
+        (bytes == 1 && (!state->indexed_supported || !palette)) ||
         (offset % bytes) || width != state->panel.width || height != state->panel.height ||
         (ULONG)width * bytes > pitch ||
         (uint64_t)offset + (uint64_t)(height - 1) * pitch + (ULONG)width * bytes > state->memory_size) {
@@ -186,7 +272,24 @@ BOOL programIntelScanout(struct IntelGraphics* card, struct IntelScanout* state,
     ULONG plane = planeBase(state);
     ULONG within_page = address & (PAGE_SIZE - 1);
     ULONG control = (state->boot.control & ~((15UL << 24) | (1UL << 20))) |
-        ((bytes == 2 ? 14UL : 4UL) << 24) | ENABLE;
+        ((bytes == 1 ? 12UL : bytes == 2 ? 14UL : 4UL) << 24) | ENABLE;
+
+    if (bytes == 1) {
+        /* Indexed pixels pass through the pipe's 256-entry RGB lookup table. */
+        control = (control & ~((3UL << 21) | (1UL << 23))) | (1UL << 30);
+        if (!state->indexed_active) {
+            ULONG base = paletteBase(state);
+            for (unsigned i = 0; i < 256; ++i) {
+                if (!readIntelDisplay(card, base + i * 4, &state->saved_palette[i])) {
+                    return FALSE;
+                }
+            }
+            state->indexed_active = TRUE;
+            setIntelPalette(card, state, 0, 256, palette);
+        }
+    } else {
+        restorePalette(card, state);
+    }
 
     if (!state->active) {
         setWatermarks(card, state, FALSE);
@@ -210,6 +313,7 @@ void restoreIntelScanout(struct IntelGraphics* card, struct IntelScanout* state)
         return;
     }
     ULONG plane = planeBase(state);
+    restorePalette(card, state);
     setScalers(card, state, TRUE);
     setWatermarks(card, state, TRUE);
     writeIntelDisplay(card, 0x6001c + state->panel.pipe * 0x1000, state->pipe_size);

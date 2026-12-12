@@ -2,6 +2,15 @@
 // Intel UHD 620 eDP Picasso96 driver. Library organization follows VideoCore.card
 // by Michal Schulz (MPL-2.0); all hardware access is through public pcie.library.
 #include "scanout.h"
+#include "blitter.h"
+#ifdef INTEL_FIXTURE
+#include "render_fixture.h"
+#else
+#include "programmable.h"
+#ifdef INTEL_RTG3D_TRIAL
+#include "rtg3d_trial.h"
+#endif
+#endif
 
 #include <stdint.h>
 #include <exec/memory.h>
@@ -35,10 +44,19 @@ struct IntelCard {
     struct Node node;
     struct IntelGraphics hardware;
     struct IntelScanout scanout;
+    struct IntelBlitter blitter;
     struct BoardInfo* board;
     ULONG offset;
     UWORD pitch, bytes;
     BOOL initialized, selected, visible, panned;
+#ifdef INTEL_FIXTURE
+    struct IntelFixture* pending_test;
+#else
+    struct Intel3DDevice* render;
+#ifdef INTEL_RTG3D_TRIAL
+    struct IntelRTGTrialProvider trial;
+#endif
+#endif
 };
 
 struct IntelBase {
@@ -97,9 +115,11 @@ static BOOL findCard(struct BoardInfo* board asm("a0"), struct IntelBase* base a
     return FALSE;
 }
 
-static unsigned pixelBytes(RGBFTYPE format)
+static unsigned pixelBytes(const struct BoardInfo* board, RGBFTYPE format)
 {
     switch (format) {
+        case RGBFB_CLUT:
+            return (board->RGBFormats & RGBFF_CLUT) ? 1 : 0;
         case RGBFB_R5G6B5PC:
             return 2;
         case RGBFB_B8G8R8A8:
@@ -112,10 +132,9 @@ static unsigned pixelBytes(RGBFTYPE format)
 static UWORD calculatePitch(struct BoardInfo* board asm("a0"), UWORD width asm("d0"), UWORD height asm("d1"),
     struct ModeInfo* mode asm("a1"), RGBFTYPE format asm("d7"))
 {
-    (void)board;
     (void)height;
     (void)mode;
-    unsigned bytes = pixelBytes(format);
+    unsigned bytes = pixelBytes(board, format);
     ULONG pitch = ((ULONG)width * bytes + 63) & ~63UL;
     return bytes && pitch <= 65472 ? pitch : 0;
 }
@@ -123,14 +142,13 @@ static UWORD calculatePitch(struct BoardInfo* board asm("a0"), UWORD width asm("
 static APTR calculateMemory(struct BoardInfo* board asm("a0"), APTR memory asm("a1"),
     struct RenderInfo* render asm("d0"), RGBFTYPE format asm("d7"))
 {
-    (void)board;
     (void)render;
-    return pixelBytes(format) ? memory : NULL;
+    return pixelBytes(board, format) ? memory : NULL;
 }
 
 static ULONG compatibleFormats(struct BoardInfo* board asm("a0"), RGBFTYPE format asm("d7"))
 {
-    return pixelBytes(format) ? board->RGBFormats : 0;
+    return pixelBytes(board, format) ? board->RGBFormats : 0;
 }
 
 static void show(struct IntelCard* card)
@@ -138,7 +156,7 @@ static void show(struct IntelCard* card)
     if (card->selected && card->visible && card->panned && card->board->ModeInfo) {
         struct ModeInfo* mode = card->board->ModeInfo;
         programIntelScanout(&card->hardware, &card->scanout, card->offset, card->pitch,
-            mode->Width, mode->Height, card->bytes);
+            mode->Width, mode->Height, card->bytes, (const UBYTE*)card->board->CLUT);
     }
 }
 
@@ -147,7 +165,7 @@ static void setGeometry(struct BoardInfo* board asm("a0"), struct ModeInfo* mode
     struct IntelCard* card = (APTR)board->CardData[0];
     struct IntelPanelTiming* panel = &card->scanout.panel;
     if (!mode || mode->Width != panel->width || mode->Height != panel->height ||
-        (mode->Depth != 16 && mode->Depth != 32)) {
+        (mode->Depth != 16 && mode->Depth != 32 && !(mode->Depth == 8 && card->scanout.indexed_supported))) {
         return;
     }
     if (board->Depth != mode->Depth) {
@@ -163,7 +181,7 @@ static void setPanning(struct BoardInfo* board asm("a0"), UBYTE* memory asm("a1"
 {
     (void)height; /* rtg.library 40 passes the virtual width only. */
     struct IntelCard* card = (APTR)board->CardData[0];
-    unsigned bytes = pixelBytes(format);
+    unsigned bytes = pixelBytes(board, format);
     ULONG pitch = calculatePitch(board, width, 0, NULL, format);
     if (!bytes || !pitch || x < 0 || y < 0 || (ULONG)memory < (ULONG)board->MemoryBase ||
         (ULONG)x + card->scanout.panel.width > width) {
@@ -215,24 +233,24 @@ static BOOL setSwitch(struct BoardInfo* board asm("a0"), BOOL enabled asm("d0"))
 static void setDAC(struct BoardInfo* board asm("a0"), UWORD region asm("d0"), RGBFTYPE format asm("d7"))
 {
     (void)region;
-    if (pixelBytes(format)) {
+    if (pixelBytes(board, format)) {
         board->RGBFormat = format;
     }
 }
 
 static void setColors(struct BoardInfo* board asm("a0"), UWORD first asm("d0"), UWORD count asm("d1"))
 {
-    /* Direct-color primary planes have no indexed palette. */
-    (void)board;
-    (void)first;
-    (void)count;
+    struct IntelCard* card = (APTR)board->CardData[0];
+    if (board->RGBFormat == RGBFB_CLUT) {
+        setIntelPalette(&card->hardware, &card->scanout, first, count, (const UBYTE*)board->CLUT);
+    }
 }
 
 static LONG resolveClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), ULONG requested asm("d0"),
     RGBFTYPE format asm("d7"))
 {
     struct IntelCard* card = (APTR)board->CardData[0];
-    if (!mode || !requested || !pixelBytes(format)) {
+    if (!mode || !requested || !pixelBytes(board, format)) {
         return -1;
     }
     mode->PixelClock = card->scanout.panel.pixel_clock_hz;
@@ -244,7 +262,7 @@ static ULONG getClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode a
 {
     (void)mode;
     struct IntelCard* card = (APTR)board->CardData[0];
-    return index == 0 && pixelBytes(format) ? card->scanout.panel.pixel_clock_hz : 0;
+    return index == 0 && pixelBytes(board, format) ? card->scanout.panel.pixel_clock_hz : 0;
 }
 
 static void setClock(struct BoardInfo* board asm("a0"))
@@ -255,7 +273,7 @@ static void setClock(struct BoardInfo* board asm("a0"))
 
 static void setMemoryMode(struct BoardInfo* board asm("a0"), RGBFTYPE format asm("d7"))
 {
-    /* Both formats share the linear GGTT aperture. */
+    /* All supported formats share the linear GGTT aperture. */
     (void)board;
     (void)format;
 }
@@ -309,7 +327,12 @@ static BOOL initCard(struct BoardInfo* board asm("a0"), const char** tooltypes a
     struct LibResolution* resolution = AllocVec(sizeof(*resolution), MEMF_PUBLIC | MEMF_CLEAR);
     struct ModeInfo* rgb565 = AllocVec(sizeof(*rgb565), MEMF_PUBLIC | MEMF_CLEAR);
     struct ModeInfo* xrgb = AllocVec(sizeof(*xrgb), MEMF_PUBLIC | MEMF_CLEAR);
-    if (!resolution || !rgb565 || !xrgb) {
+    struct ModeInfo* indexed = NULL;
+    if (card->scanout.indexed_supported) {
+        indexed = AllocVec(sizeof(*indexed), MEMF_PUBLIC | MEMF_CLEAR);
+    }
+    if (!resolution || !rgb565 || !xrgb || (card->scanout.indexed_supported && !indexed)) {
+        FreeVec(indexed);
         FreeVec(xrgb);
         FreeVec(rgb565);
         FreeVec(resolution);
@@ -324,8 +347,11 @@ static BOOL initCard(struct BoardInfo* board asm("a0"), const char** tooltypes a
     board->PaletteChipType = PCT_Unknown;
     board->BitsPerCannon = 8;
     board->Flags &= ~(0xffffUL | BIF_HIRESSPRITE | BIF_SYSTEM2SCREENBLITS | BIF_PALETTESWITCH | BIF_DACSWITCH);
-    board->Flags |= BIF_INTERNALMODESONLY | BIF_INDISPLAYCHAIN | BIF_GRANTDIRECTACCESS | BIF_NOBLITTER;
+    board->Flags |= BIF_INTERNALMODESONLY | BIF_INDISPLAYCHAIN | BIF_GRANTDIRECTACCESS;
     board->RGBFormats = RGBFF_R5G6B5PC | RGBFF_B8G8R8A8;
+    if (indexed) {
+        board->RGBFormats |= RGBFF_CLUT;
+    }
     board->SoftSpriteFlags = board->RGBFormats;
     board->CardData[0] = (ULONG)card;
     board->SetSwitch = setSwitch;
@@ -356,17 +382,17 @@ static BOOL initCard(struct BoardInfo* board asm("a0"), const char** tooltypes a
     resolution->BoardInfo = board;
 
     for (unsigned i = 0; i < MAXMODES; ++i) {
-        BOOL supported = i == HICOLOR || i == TRUEALPHA;
+        const BOOL supported = (i == CHUNKY && indexed) || i == HICOLOR || i == TRUEALPHA;
         board->MaxHorValue[i] = supported ? panel->htotal : 0;
         board->MaxVerValue[i] = supported ? panel->vtotal : 0;
         board->MaxHorResolution[i] = supported ? panel->width : 0;
         board->MaxVerResolution[i] = supported ? panel->height : 0;
         board->PixelClockCount[i] = supported ? 1 : 0;
         if (supported) {
-            struct ModeInfo* mode = i == TRUEALPHA ? xrgb : rgb565;
+            struct ModeInfo* mode = i == CHUNKY ? indexed : i == HICOLOR ? rgb565 : xrgb;
             mode->Width = panel->width;
             mode->Height = panel->height;
-            mode->Depth = i == HICOLOR ? 16 : 32;
+            mode->Depth = i == CHUNKY ? 8 : i == HICOLOR ? 16 : 32;
             mode->PixelClock = panel->pixel_clock_hz;
             mode->HorTotal = panel->htotal;
             mode->VerTotal = panel->vtotal;
@@ -382,7 +408,18 @@ static BOOL initCard(struct BoardInfo* board asm("a0"), const char** tooltypes a
     AddTail((struct List*)&board->ResolutionsList, &resolution->Node);
     card->visible = TRUE;
     card->initialized = TRUE;
+#ifndef INTEL_FIXTURE
+    if (!(board->Flags & BIF_NOBLITTER)) {
+        installIntelBlitter(&card->blitter, &card->hardware, &card->scanout, board);
+    }
+#endif
     publishIntelEdid(&card->hardware, board->BoardNum);
+#ifdef INTEL_RTG3D_AUTO_TRIAL
+    struct Library* registry = OpenLibrary("rtg3d.library", RTG3D_ABI_VERSION);
+    if (registry && intelRTGTrialRegistration(&card->trial, &base->card.LibBase, board, registry, TRUE) != RTG3D_OK) {
+        CloseLibrary(registry);
+    }
+#endif
     return TRUE;
 }
 
@@ -447,5 +484,111 @@ static APTR initLib(struct IntelBase* base asm("d0"), BPTR seglist asm("a0"), st
     return base;
 }
 
-static const APTR functions[] = {openLib, closeLib, expungeLib, reserved, findCard, initCard, (APTR)-1};
+#ifndef INTEL_FIXTURE
+struct Intel3DContext* openIntel3DOnBoard(struct Library* library, const struct RenderInfo* surface,
+    UWORD width, UWORD height)
+{
+    if (!library || !surface || !surface->Memory || surface->BytesPerRow <= 0 ||
+        !width || !height || width > 4096 || height > 4096) {
+        return NULL;
+    }
+
+    struct IntelBase* base = (struct IntelBase*)library;
+    struct ExecBase* SysBase = base->card.ExecBase;
+    for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct IntelCard* card = (APTR)node;
+        struct BoardInfo* board = card->board;
+        uintptr_t bitmap = (uintptr_t)surface->Memory;
+        uintptr_t start = (uintptr_t)board->MemoryBase;
+        if (!card->initialized || board->CardBase != &base->card || board->CardData[0] != (ULONG)card ||
+            bitmap < start || bitmap - start >= board->MemorySize) {
+            continue;
+        }
+
+        ObtainSemaphore(&board->BoardLock);
+        if (!card->render) {
+            card->render = AllocMem(sizeof(*card->render), MEMF_PUBLIC | MEMF_CLEAR);
+            if (card->render) {
+                card->render->hardware = &card->hardware;
+                card->render->scanout = &card->scanout;
+                card->render->board = board;
+            }
+        }
+        struct Intel3DContext* context = openIntel3D(card->render, surface->RGBFormat, width, height);
+        ReleaseSemaphore(&board->BoardLock);
+        return context;
+    }
+    return NULL;
+}
+
+#ifdef INTEL_RTG3D_TRIAL
+static LONG trialRegistration(struct Library* registry asm("a0"), APTR memory asm("a1"),
+    ULONG add asm("d0"), struct IntelBase* base asm("a6"))
+{
+    for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct IntelCard* card = (APTR)node;
+
+        if (card->initialized && card->board->MemoryBase == memory) {
+            return intelRTGTrialRegistration(&card->trial, &base->card.LibBase, card->board, registry, add);
+        }
+    }
+
+    return RTG3D_NO_PROVIDER;
+}
+#endif
+
+static const struct Intel3DInterface* getIntel3DInterface(ULONG version asm("d0"))
+{
+    return version == INTEL_3D_INTERFACE_VERSION ? &intel3DInterface : NULL;
+}
+#else
+/* This entry exists only in the separately named, uninstalled test Resident.
+ * Work is requested by the companion CLI after P96 activated a real board. */
+static void runTest(struct IntelBase* base asm("a6"), struct IntelFixtureReport* report asm("a0"),
+    APTR front asm("a1"), ULONG request asm("d0"), const uint8_t* bundle asm("a2"),
+    ULONG bundle_bytes asm("d1"))
+{
+    if (!report || request > INTEL_TEST_UNIFORM_SPLIT ||
+        report->id != (request == INTEL_TEST_BLIT ? INTEL_BCS_FIXTURE_ID : INTEL_FIXTURE_ID)) {
+        return;
+    }
+    bool recover = request == INTEL_TEST_RELEASE;
+    report->step = INTEL_FIXTURE_ABSENT;
+    struct ExecBase* SysBase = base->card.ExecBase;
+    for (struct Node* n = base->boards.lh_Head; n->ln_Succ; n = n->ln_Succ) {
+        struct IntelCard* card = (APTR)n;
+        struct BoardInfo* board = card->board;
+        if (!card->initialized || board->CardBase != &base->card || board->CardData[0] != (ULONG)card) {
+            continue;
+        }
+        if (recover ? !card->pending_test : !front || (uintptr_t)front < (uintptr_t)board->MemoryBase ||
+                (uintptr_t)front - (uintptr_t)board->MemoryBase >= board->MemorySize) {
+            continue;
+        }
+        if (!AttemptSemaphore(&board->BoardLock)) {
+            report->step = INTEL_FIXTURE_BUSY;
+            return;
+        }
+        uint64_t pan = (uint64_t)(UWORD)board->YOffset * card->pitch + (ULONG)(UWORD)board->XOffset * card->bytes;
+        if (recover || (card->selected && card->visible && card->panned && pan <= card->offset &&
+                (uintptr_t)front - (uintptr_t)board->MemoryBase == card->offset - pan)) {
+            runIntelFixture(&card->pending_test, &card->hardware, &card->scanout, board, card->offset,
+                card->pitch, request, report, bundle, bundle_bytes);
+        }
+        ReleaseSemaphore(&board->BoardLock);
+        return;
+    }
+}
+#endif
+
+static const APTR functions[] = {openLib, closeLib, expungeLib, reserved, findCard, initCard,
+#ifdef INTEL_FIXTURE
+    runTest,
+#else
+    getIntel3DInterface,
+#ifdef INTEL_RTG3D_TRIAL
+    trialRegistration,
+#endif
+#endif
+    (APTR)-1};
 static const ULONG init_table[] = {sizeof(struct IntelBase), (ULONG)functions, 0, (ULONG)initLib};

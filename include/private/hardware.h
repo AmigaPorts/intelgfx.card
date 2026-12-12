@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 
+#include "render_power.h"
 #include <exec/execbase.h>
+#include <devices/timer.h>
 #include <libraries/openpci.h>
 
 #define INTEL_BOARD_NAME "UHD620"
 
 struct IntelGraphics {
+    struct IntelGraphicsPower power;
     struct ExecBase* exec;
     struct Library* pci;
     struct pci_dev* device;
@@ -14,9 +17,12 @@ struct IntelGraphics {
     UBYTE* mmio;
     UBYTE* index_port;
     ULONG mmio_size;
+    struct timerequest clock;
+    ULONG frequency;
 };
 
 BOOL openIntelGraphics(struct IntelGraphics* card, struct ExecBase* exec, struct Library* pci, struct pci_dev* device);
+ULONG intelFenceTime(struct IntelGraphics* card);
 void closeIntelGraphics(struct IntelGraphics* card);
 BOOL readIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG* value);
 

@@ -1,0 +1,200 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+#include "blitter.h"
+#include "fence_wait.h"
+#include <boardinfo.h>
+#define __NOLIBBASE__
+#include <proto/exec.h>
+#include <proto/pcie.h>
+
+enum { PAGE = 4096, POLLS = 8192 };
+enum { COMMAND, SCRATCH, VIDEO, NMAPS };
+
+static unsigned pixelSize(RGBFTYPE format)
+{
+    switch (format) {
+        case RGBFB_CLUT: return 1;
+        case RGBFB_R5G6B5PC: return 2;
+        case RGBFB_B8G8R8A8:
+        case RGBFB_R8G8B8A8: return 4;
+        default: return 0;
+    }
+}
+
+static bool surface(struct BoardInfo* board, const struct RenderInfo* ri, unsigned cpp,
+    WORD x, WORD y, WORD width, WORD height, struct IntelBltSurface* result)
+{
+    if (!ri || ri->BytesPerRow <= 0 || !cpp || x < 0 || y < 0 || width <= 0 || height <= 0 ||
+        (uintptr_t)ri->Memory < (uintptr_t)board->MemoryBase) {
+        return false;
+    }
+
+    uint32_t offset = (uintptr_t)ri->Memory - (uintptr_t)board->MemoryBase;
+    unsigned pitch = ri->BytesPerRow;
+    unsigned rows = (unsigned)y + height;
+    unsigned right = (unsigned)x + width;
+
+    if (offset >= board->MemorySize || offset % cpp || (pitch & 3) || right > pitch / cpp ||
+        (rows - 1) * pitch + right * cpp > board->MemorySize - offset) {
+        return false;
+    }
+
+    *result = (struct IntelBltSurface){VIDEO, offset, pitch, right, rows};
+    return true;
+}
+
+enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct RenderInfo* src,
+    const struct RenderInfo* dst, WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, ULONG format)
+{
+    struct IntelBlitter* blitter = (APTR)board->CardData[1];
+    struct IntelBltSurface from, to;
+    unsigned cpp = pixelSize(format);
+    if (!blitter || !blitter->queue.enabled ||
+        !surface(board, src, cpp, sx, sy, width, height, &from) ||
+        !surface(board, dst, cpp, dx, dy, width, height, &to)) {
+        return INTEL_BLT_COPY_REJECTED;
+    }
+
+    struct ExecBase* SysBase = board->ExecBase;
+    struct IntelBltRect rect = {(unsigned)sx, (unsigned)sy, (unsigned)width, (unsigned)height};
+    ObtainSemaphore(&board->BoardLock);
+    bool submitted = submitIntelBcsCopy(&blitter->engine, COMMAND, &blitter->batch, &from, &to,
+        rect, dx, dy, cpp, SCRATCH);
+    enum IntelBltCopyResult result = INTEL_BLT_COPY_REJECTED;
+
+    // Direct-access bitmap owners may immediately read or reuse these pixels.
+    // Wait for the final cache flush and context retirement. After submission
+    // an overlapping move cannot safely be repeated through the default vector.
+    if (submitted && pollIntelBcsQueue(&blitter->queue, &blitter->regs, 32)) {
+        result = INTEL_BLT_COPY_RETIRED;
+    } else if (submitted) {
+        struct IntelGraphics* card = blitter->hardware;
+        struct IntelFenceWait wait = {0};
+        ULONG last_progress = intelFenceTime(card);
+        ULONG head = blitter->regs.read(blitter->regs.owner, 0x22034);
+        bool try_wait = true;
+        for (;;) {
+            if (pollIntelBcsQueue(&blitter->queue, &blitter->regs, 32)) {
+                result = INTEL_BLT_COPY_RETIRED;
+                break;
+            }
+            ULONG now = intelFenceTime(card);
+            ULONG next = blitter->regs.read(blitter->regs.owner, 0x22034);
+            if (head != next) {
+                last_progress = now;
+                head = next;
+            }
+            if (now - last_progress < card->frequency) {
+                if (try_wait) {
+                    beginIntelFenceWait(card, &wait);
+                    try_wait = false;
+                }
+                if (wait.port) {
+                    armIntelFenceWait(card, &wait, 1000);
+                    WaitIO(&wait.timer.tr_node);
+                }
+                continue;
+            }
+
+            if (cancelIntelBcsCopy(&blitter->engine, POLLS)) {
+                result = INTEL_BLT_COPY_ABORTED;
+                break;
+            }
+        }
+        endIntelFenceWait(card, &wait);
+        if (!blitter->queue.enabled) {
+            closeIntelBcsEngine(&blitter->engine, POLLS);
+        }
+    }
+    ReleaseSemaphore(&board->BoardLock);
+    return result;
+}
+
+static void blitRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD sx asm("d0"),
+    WORD sy asm("d1"), WORD dx asm("d2"), WORD dy asm("d3"), WORD width asm("d4"), WORD height asm("d5"),
+    UBYTE mask asm("d6"), RGBFTYPE format asm("d7"))
+{
+    if ((format == RGBFB_CLUT && mask != 255) ||
+        copyIntelBltRect(board, ri, ri, sx, sy, dx, dy, width, height, format) == INTEL_BLT_COPY_REJECTED) {
+        board->BlitRectDefault(board, ri, sx, sy, dx, dy, width, height, mask, format);
+    }
+}
+
+static void blitComplete(struct BoardInfo* board asm("a0"), struct RenderInfo* src asm("a1"),
+    struct RenderInfo* dst asm("a2"), WORD sx asm("d0"), WORD sy asm("d1"), WORD dx asm("d2"),
+    WORD dy asm("d3"), WORD width asm("d4"), WORD height asm("d5"), UBYTE op asm("d6"), RGBFTYPE format asm("d7"))
+{
+    if (op != 12 ||
+        copyIntelBltRect(board, src, dst, sx, sy, dx, dy, width, height, format) == INTEL_BLT_COPY_REJECTED) {
+        board->BlitRectNoMaskCompleteDefault(board, src, dst, sx, sy, dx, dy, width, height, op, format);
+    }
+}
+
+void installIntelBlitter(struct IntelBlitter* b, struct IntelGraphics* hardware,
+    const struct IntelScanout* fb, struct BoardInfo* board)
+{
+    struct Library* PCIEBase = hardware->pci;
+    uint16_t command = pci_read_config_word(4, hardware->device);
+    if (!hardware->frequency || board->CardData[1] || !board->BlitRectDefault || !board->BlitRectNoMaskCompleteDefault ||
+        (command & 6) != 6 || command == 0xffff || !bindIntelRcsRegisters(hardware, &b->regs)) {
+        return;
+    }
+
+    // Reserve workspace beyond the three advertised framebuffers. The display
+    // and software renderer keep their original memory if the region is absent.
+    uint32_t first = fb->gpu_base + fb->memory_size;
+    uint32_t wanted = ((fb->panel.width * 4U + 63) & ~63U) * fb->panel.height;
+    wanted = (wanted + PAGE - 1) & ~(PAGE - 1U);
+    b->mappings[COMMAND].address = 0x10000;
+    b->mappings[COMMAND].bytes = PAGE;
+    b->mappings[SCRATCH] = (struct IntelRcsMapping){0x200000, 0, wanted, true};
+    b->mappings[VIDEO] = (struct IntelRcsMapping){UINT64_C(1) << 32, fb->stolen + fb->gpu_base, fb->memory_size, true};
+    uint32_t tables = sizeIntelRcsTables(b->mappings, NMAPS);
+    uint32_t overhead = INTEL_BCS_QUEUE_BYTES + tables + PAGE;
+    if (!tables || first >= fb->data_size || overhead >= fb->data_size - first) {
+        return;
+    }
+    uint32_t available = fb->data_size - first - overhead;
+    if (wanted > available) {
+        wanted = available & ~(PAGE - 1U);
+    }
+
+    unsigned bytes = 0;
+    while (bytes < overhead + wanted) {
+        uint32_t at = first + bytes;
+        ULONG physical;
+        if (!readIntelGttPage(hardware, at / PAGE, &physical) || physical != fb->stolen + at) {
+            break;
+        }
+        bytes += PAGE;
+    }
+    if (bytes <= overhead || (uint64_t)fb->aperture + first + bytes > (UINT64_C(1) << 32)) {
+        return;
+    }
+
+    APTR storage = ObtainPCIRegion(hardware->device, fb->aperture + first, bytes);
+    if (!storage) {
+        return;
+    }
+
+    struct IntelRcsRegion area = {storage, first, fb->stolen + first, INTEL_BCS_QUEUE_BYTES};
+    struct IntelRcsRegion table = {area.cpu + area.bytes / 4, first + area.bytes,
+        area.physical + area.bytes, tables};
+    b->batch = (struct IntelRcsRegion){table.cpu + tables / 4, table.ggtt + tables, table.physical + tables, PAGE};
+    b->mappings[COMMAND].physical = b->batch.physical;
+    b->mappings[SCRATCH].physical = b->batch.physical + PAGE;
+    b->mappings[SCRATCH].bytes = bytes - overhead;
+    b->hardware = hardware;
+    b->engine.power = &hardware->power;
+    if (!initIntelBcsQueue(&b->queue, &area, &table, b->mappings, NMAPS, 1) ||
+        !openIntelBcsEngine(&b->engine, &b->queue, &b->regs, POLLS)) {
+        if (!b->queue.pinned) {
+            ReleasePCIRegion(hardware->device, storage);
+        }
+        return;
+    }
+
+    board->CardData[1] = (ULONG)b;
+    board->BlitRect = blitRect;
+    board->BlitRectNoMaskComplete = blitComplete;
+    board->Flags |= BIF_BLITTER;
+}
