@@ -1,0 +1,10 @@
+* SPDX-License-Identifier: MPL-2.0
+==id $Id: intelgfx.sfd 1.1 $
+==base _IntelGfxBase
+==basetype struct Library *
+==libname intelgfx.card
+==bias 42
+==public
+==include <intelgfx/render.h>
+const struct Intel3DInterface *GetIntel3DInterface(ULONG version) (D0)
+==end

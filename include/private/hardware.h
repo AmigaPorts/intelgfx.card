@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #pragma once
 
+#include "render_power.h"
 #include <exec/execbase.h>
 #include <libraries/openpci.h>
 
 #define INTEL_BOARD_NAME "UHD620"
 
 struct IntelGraphics {
+    struct IntelGraphicsPower power;
     struct ExecBase* exec;
     struct Library* pci;
     struct pci_dev* device;
