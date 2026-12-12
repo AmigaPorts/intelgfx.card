@@ -42,23 +42,9 @@ static bool surface(struct BoardInfo* board, const struct RenderInfo* ri, unsign
     return true;
 }
 
-enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct RenderInfo* src,
-    const struct RenderInfo* dst, WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, ULONG format)
+static enum IntelBltCopyResult completeBlit(struct IntelBlitter* blitter, bool submitted)
 {
-    struct IntelBlitter* blitter = (APTR)board->CardData[1];
-    struct IntelBltSurface from, to;
-    unsigned cpp = pixelSize(format);
-    if (!blitter || !blitter->queue.enabled ||
-        !surface(board, src, cpp, sx, sy, width, height, &from) ||
-        !surface(board, dst, cpp, dx, dy, width, height, &to)) {
-        return INTEL_BLT_COPY_REJECTED;
-    }
-
-    struct ExecBase* SysBase = board->ExecBase;
-    struct IntelBltRect rect = {(unsigned)sx, (unsigned)sy, (unsigned)width, (unsigned)height};
-    ObtainSemaphore(&board->BoardLock);
-    bool submitted = submitIntelBcsCopy(&blitter->engine, COMMAND, &blitter->batch, &from, &to,
-        rect, dx, dy, cpp, SCRATCH);
+    struct ExecBase* SysBase = blitter->hardware->exec;
     enum IntelBltCopyResult result = INTEL_BLT_COPY_REJECTED;
 
     // Direct-access bitmap owners may immediately read or reuse these pixels.
@@ -105,6 +91,27 @@ enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct R
             closeIntelBcsEngine(&blitter->engine, POLLS);
         }
     }
+    return result;
+}
+
+enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct RenderInfo* src,
+    const struct RenderInfo* dst, WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, ULONG format)
+{
+    struct IntelBlitter* blitter = (APTR)board->CardData[1];
+    struct IntelBltSurface from, to;
+    unsigned cpp = pixelSize(format);
+    if (!blitter || !blitter->queue.enabled ||
+        !surface(board, src, cpp, sx, sy, width, height, &from) ||
+        !surface(board, dst, cpp, dx, dy, width, height, &to)) {
+        return INTEL_BLT_COPY_REJECTED;
+    }
+
+    struct ExecBase* SysBase = board->ExecBase;
+    struct IntelBltRect rect = {(unsigned)sx, (unsigned)sy, (unsigned)width, (unsigned)height};
+    ObtainSemaphore(&board->BoardLock);
+    bool submitted = submitIntelBcsCopy(&blitter->engine, COMMAND, &blitter->batch, &from, &to,
+        rect, dx, dy, cpp, SCRATCH);
+    enum IntelBltCopyResult result = completeBlit(blitter, submitted);
     ReleaseSemaphore(&board->BoardLock);
     return result;
 }
@@ -116,6 +123,32 @@ static void blitRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     if ((format == RGBFB_CLUT && mask != 255) ||
         copyIntelBltRect(board, ri, ri, sx, sy, dx, dy, width, height, format) == INTEL_BLT_COPY_REJECTED) {
         board->BlitRectDefault(board, ri, sx, sy, dx, dy, width, height, mask, format);
+    }
+}
+
+static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD x asm("d0"),
+    WORD y asm("d1"), WORD width asm("d2"), WORD height asm("d3"), ULONG pen asm("d4"), UBYTE mask asm("d5"),
+    RGBFTYPE format asm("d7"))
+{
+    struct IntelBlitter* blitter = (APTR)board->CardData[1];
+    struct IntelBltSurface to;
+    unsigned cpp = pixelSize(format);
+    enum IntelBltCopyResult result = INTEL_BLT_COPY_REJECTED;
+
+    if (blitter && blitter->queue.enabled && (format != RGBFB_CLUT || mask == 255) &&
+        surface(board, ri, cpp, x, y, width, height, &to)) {
+        struct ExecBase* SysBase = board->ExecBase;
+        struct IntelBltRect rect = {(unsigned)x, (unsigned)y, (unsigned)width, (unsigned)height};
+        ULONG color = cpp == 4 ? __builtin_bswap32(pen) : cpp == 2 ? __builtin_bswap16((UWORD)pen) : pen;
+
+        ObtainSemaphore(&board->BoardLock);
+        bool submitted = submitIntelBcsFill(&blitter->engine, COMMAND, &blitter->batch, &to, rect, cpp, color);
+        result = completeBlit(blitter, submitted);
+        ReleaseSemaphore(&board->BoardLock);
+    }
+
+    if (result == INTEL_BLT_COPY_REJECTED) {
+        board->FillRectDefault(board, ri, x, y, width, height, pen, mask, format);
     }
 }
 
@@ -134,7 +167,8 @@ void installIntelBlitter(struct IntelBlitter* b, struct IntelGraphics* hardware,
 {
     struct Library* PCIEBase = hardware->pci;
     uint16_t command = pci_read_config_word(4, hardware->device);
-    if (!hardware->frequency || board->CardData[1] || !board->BlitRectDefault || !board->BlitRectNoMaskCompleteDefault ||
+    if (!hardware->frequency || board->CardData[1] || !board->FillRectDefault ||
+        !board->BlitRectDefault || !board->BlitRectNoMaskCompleteDefault ||
         (command & 6) != 6 || command == 0xffff || !bindIntelRcsRegisters(hardware, &b->regs)) {
         return;
     }
@@ -194,6 +228,7 @@ void installIntelBlitter(struct IntelBlitter* b, struct IntelGraphics* hardware,
     }
 
     board->CardData[1] = (ULONG)b;
+    board->FillRect = fillRect;
     board->BlitRect = blitRect;
     board->BlitRectNoMaskComplete = blitComplete;
     board->Flags |= BIF_BLITTER;

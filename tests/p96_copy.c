@@ -136,6 +136,81 @@ static int exercise(struct BitMap* bitmap, unsigned cpp, unsigned first_row, int
     return result;
 }
 
+static int exerciseFill(struct Screen* screen, unsigned cpp, unsigned first_row, UBYTE pen)
+{
+    struct BitMap* bitmap = screen->RastPort.BitMap;
+    struct RenderInfo ri;
+    LONG lock = p96LockBitMap(bitmap, (UBYTE*)&ri, sizeof(ri));
+    if (!lock) {
+        return 20;
+    }
+
+    UBYTE bytes[WIDTH * 4 + 8];
+    unsigned line_bytes = WIDTH * cpp + 8;
+    UBYTE* pixels = (UBYTE*)ri.Memory + first_row * ri.BytesPerRow;
+    for (unsigned y = 0; y < HEIGHT; ++y) {
+        for (unsigned i = 0; i < line_bytes; ++i) {
+            bytes[i] = sample(i, y);
+        }
+        CopyMem(bytes, pixels + y * ri.BytesPerRow, line_bytes);
+    }
+    p96UnlockBitMap(bitmap, lock);
+
+    // WritePixel retains P96's software path. Its pixel supplies an independent
+    // native-format reference, including CLUT lookup and packed-pixel byte order.
+    struct RastPort rp;
+    InitRastPort(&rp);
+    rp.BitMap = bitmap;
+    SetAPen(&rp, pen);
+    WritePixel(&rp, WIDTH + 1, first_row);
+    WaitBlit();
+    lock = p96LockBitMap(bitmap, (UBYTE*)&ri, sizeof(ri));
+    if (!lock) {
+        return 20;
+    }
+    UBYTE color[4];
+    CopyMem((UBYTE*)ri.Memory + first_row * ri.BytesPerRow + (WIDTH + 1) * cpp, color, cpp);
+    p96UnlockBitMap(bitmap, lock);
+
+    ULONG old, completed;
+    if (!sequence(&old)) {
+        return 20;
+    }
+    RectFill(&rp, 13, first_row + 17, WIDTH - 14, first_row + HEIGHT - 18);
+    WaitBlit();
+    lock = p96LockBitMap(bitmap, (UBYTE*)&ri, sizeof(ri));
+    if (!lock) {
+        return 20;
+    }
+
+    int result = 0;
+    pixels = (UBYTE*)ri.Memory + first_row * ri.BytesPerRow;
+    for (unsigned y = 0; y < HEIGHT && !result; ++y) {
+        CopyMem(pixels + y * ri.BytesPerRow, bytes, line_bytes);
+        for (unsigned i = 0; i < line_bytes; ++i) {
+            unsigned x = i / cpp;
+            UBYTE expected = sample(i, y);
+            if ((x >= 13 && x <= WIDTH - 14 && y >= 17 && y <= HEIGHT - 18) ||
+                (x == WIDTH + 1 && y == 0)) {
+                expected = color[i % cpp];
+            }
+            if (bytes[i] != expected) {
+                printf("Fill mismatch at row %u byte %u, pen %u\n", y, i, pen);
+                result = 10;
+                break;
+            }
+        }
+    }
+    p96UnlockBitMap(bitmap, lock);
+    if (!sequence(&completed) || completed == old) {
+        puts("No hardware completion for public RectFill");
+        return 20;
+    }
+    printf("RectFill pen %u: sequence %lu -> %lu, readback %s\n", pen, old, completed,
+        result ? "failed" : "passed");
+    return result;
+}
+
 int main(void)
 {
     PCIEBase = OpenLibrary("pcie.library", 2);
@@ -188,6 +263,11 @@ int main(void)
                     }
                     if (!result) {
                         result = exercise(bm, cpp, first_row, DX, 0, DX);
+                    }
+                    for (UBYTE pen = 1; pen <= 3 && !result; ++pen) {
+                        SetRGB32(&screen->ViewPort, pen, 0x31a5927cU * pen,
+                            0xb9d32749U * pen, 0x6741c539U * pen);
+                        result = exerciseFill(screen, cpp, first_row, pen);
                     }
                 }
                 p96CloseScreen(screen);

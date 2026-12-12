@@ -291,6 +291,8 @@ int main(void)
     struct IntelRcsRegion foreign_upload = upload;
     foreign_upload.physical += 4096;
     CHECK(!submitIntelBcsCopy(&engine, 0, &foreign_upload, &source, &dest, rect, 3, 3, 4, 2));
+    CHECK(!submitIntelBcsFill(&engine, 0, &foreign_upload, &dest, rect, 4, 0x7b29c56e));
+    CHECK(!submitIntelBcsFill(&engine, 1, &upload, &dest, rect, 4, 0x7b29c56e));
 
     for (unsigned i = 0; i < 130; ++i) {
         unsigned tail = q.tail, sequence = i + 1;
@@ -307,6 +309,7 @@ int main(void)
         const uint32_t golden[16] = {0x18800101, 0x10000, 1, 0, 0x13004003, 0x314004, 0, sequence, ~sequence};
         for (unsigned j = 0; j < 16; ++j) CHECK(intelGpuWord(ring[j]) == golden[j]);
         CHECK(!submitIntelBcsCopy(&engine, 0, &upload, &source, &dest, rect, 1, 2, 4, 2));
+        CHECK(!submitIntelBcsFill(&engine, 0, &upload, &dest, rect, 4, 0x7b29c56e));
         CHECK(!memcmp(batch, expected, length * 4));
         CHECK(!pollIntelBcsQueue(&q, &regs, 2));
         volatile uint32_t* fence = region.cpu + 4096;
@@ -326,7 +329,6 @@ int main(void)
         d.event = 0x18;
         d.status = 4;
         CHECK(!pollIntelBcsQueue(&q, &regs, 2));
-        if (i == 129) CHECK(!closeIntelBcsEngine(&engine, 2) && q.pinned && !releaseIntelBcsQueue(&q));
         d.status = 1;
         d.hws += 4096;
         CHECK(!pollIntelBcsQueue(&q, &regs, 2));
@@ -334,6 +336,21 @@ int main(void)
         CHECK(pollIntelBcsQueue(&q, &regs, 2) && !q.pending && q.initial_state == INTEL_CONTEXT_SAVED);
         CHECK(intelGpuWord(image[3]) == 0x90008);
     }
+
+    _Alignas(4) uint32_t expected_fill[8];
+    CHECK(encodeIntelBcsFill(maps, 3, &dest, rect, 4, 0x7b29c56e, expected_fill, 8) == 8);
+    CHECK(submitIntelBcsFill(&engine, 0, &upload, &dest, rect, 4, 0x7b29c56e));
+    CHECK(q.pending && q.sequence == 131 && !memcmp(batch, expected_fill, sizeof(expected_fill)));
+    CHECK(!submitIntelBcsFill(&engine, 0, &upload, &dest, rect, 4, 0));
+    CHECK(!memcmp(batch, expected_fill, sizeof(expected_fill)));
+    CHECK(!pollIntelBcsQueue(&q, &regs, 2));
+    CHECK(!closeIntelBcsEngine(&engine, 2) && q.pinned && !releaseIntelBcsQueue(&q));
+
+    region.cpu[4096] = intelGpuWord(q.sequence);
+    region.cpu[4097] = intelGpuWord(~q.sequence);
+    image[5] = intelGpuWord(q.tail);
+    d.status_ptr = (d.status_ptr & 0x700) | 4;
+    CHECK(pollIntelBcsQueue(&q, &regs, 2) && !q.pending);
     d.hws += 4096;
     CHECK(!closeIntelBcsEngine(&engine, 3) && q.pinned && d.resets == 2);
     d.hws -= 4096;
@@ -344,5 +361,6 @@ int main(void)
     CHECK(releaseIntelBcsQueue(&q));
     puts("BCS register model: 130 direct/overlapping copy submissions, ring/CSB wrap, "
         "GGTT fences, foreign ownership and reset recovery passed");
+    puts("BCS solid fill submission: upload ownership, pending-command protection and retirement passed");
     return testBoardCopies();
 }

@@ -58,6 +58,33 @@ static bool execute(const uint32_t* p, size_t count)
             i += 5;
             continue;
         }
+        if ((opcode & ~0x00300000U) == 0x54000005) {
+            CHECK(count - i > 7);
+            uint32_t control = intelGpuWord(p[i+1]);
+            unsigned depth = control >> 24;
+            CHECK(depth == 0 || depth == 1 || depth == 3);
+            unsigned cpp = depth == 3 ? 4 : depth + 1;
+            CHECK(opcode == (cpp == 4 ? 0x54300005U : 0x54000005U));
+            CHECK((control & 0x00ff0000U) == 0x00f00000U);
+
+            unsigned pitch = control & 65535;
+            unsigned first = intelGpuWord(p[i+2]), last = intelGpuWord(p[i+3]);
+            unsigned width = (last & 65535) - (first & 65535);
+            unsigned height = (last >> 16) - (first >> 16);
+            uint32_t color = intelGpuWord(p[i+6]);
+            size_t dst = indexOf(address(p+i+4)) + (first >> 16) * pitch + (first & 65535) * cpp;
+            CHECK(width && height && dst + (height - 1) * pitch + width * cpp <= BYTES);
+
+            for (unsigned row = 0; row < height; ++row) {
+                for (unsigned pixel = 0; pixel < width; ++pixel) {
+                    for (unsigned byte = 0; byte < cpp; ++byte) {
+                        video[dst + row * pitch + pixel * cpp + byte] = color >> (byte * 8);
+                    }
+                }
+            }
+            i += 7;
+            continue;
+        }
         CHECK(count - i > 10);
         uint32_t control = intelGpuWord(p[i+1]);
         unsigned depth = control >> 24;
@@ -187,9 +214,54 @@ static bool rejected(void)
     return true;
 }
 
+static bool solidFill(unsigned cpp, unsigned mapping, unsigned leading)
+{
+    struct IntelBltSurface dst = {mapping, 64 + leading * cpp, 128, 24, 21};
+    struct IntelBltRect rect = {3, 5, 17, 11};
+    uint32_t color = 0x7b29c56e;
+    for (unsigned i = 0; i < BYTES; ++i) {
+        video[i] = (uint8_t)(i * 193u + (i >> 7));
+    }
+    memcpy(expected, video, BYTES);
+
+    size_t dst_byte = maps[mapping].physical - maps[0].physical + dst.offset;
+    for (unsigned row = rect.y; row < rect.y + rect.height; ++row) {
+        for (unsigned x = rect.x; x < rect.x + rect.width; ++x) {
+            for (unsigned byte = 0; byte < cpp; ++byte) {
+                expected[dst_byte + row * dst.pitch + x * cpp + byte] = color >> (byte * 8);
+            }
+        }
+    }
+
+    _Alignas(4) uint32_t words[10];
+    memset(words, 0x37, sizeof(words));
+    CHECK(encodeIntelBcsFill(maps, 4, &dst, rect, cpp, color, words + 1, 8) == 8);
+    CHECK(execute(words + 1, 8) && !memcmp(video, expected, BYTES));
+    CHECK(words[0] == 0x37373737 && words[9] == 0x37373737);
+
+    memset(words, 0x37, sizeof(words));
+    CHECK(!encodeIntelBcsFill(maps, 4, &dst, rect, cpp, color, words + 1, 7));
+    rect.width = dst.width;
+    CHECK(!encodeIntelBcsFill(maps, 4, &dst, rect, cpp, color, words + 1, 8));
+    rect.width = 17;
+    rect.height = UINT32_MAX;
+    CHECK(!encodeIntelBcsFill(maps, 4, &dst, rect, cpp, color, words + 1, 8));
+    for (unsigned i = 0; i < 10; ++i) {
+        CHECK(words[i] == 0x37373737);
+    }
+    return true;
+}
+
 int main(void)
 {
     for (unsigned cpp = 1; cpp <= 4; cpp *= 2) {
+        for (unsigned mapping = 0; mapping < 4; ++mapping) {
+            for (unsigned leading = 0; leading < 4; ++leading) {
+                if (!solidFill(cpp, mapping, leading)) {
+                    return 20;
+                }
+            }
+        }
         for (unsigned layout = 0; layout < 8; ++layout) {
             for (unsigned direction = 0; direction < 9; ++direction) {
                 if (!sample(cpp, direction, layout)) {
@@ -203,5 +275,6 @@ int main(void)
     }
     puts("216 guarded BCS copies: 8/16/32bpp, overlap directions, mixed pitches, physical aliases,");
     puts("disjoint columns, displaced views, scratch flush visibility, invalid bounds and GGTT fences.");
+    puts("48 guarded BCS solid fills: native colors, 8/16/32bpp, high addresses and displaced views.");
     return 0;
 }

@@ -133,6 +133,33 @@ size_t encodeIntelBcsCopy(const struct IntelRcsMapping* maps, unsigned count,
     return needed;
 }
 
+size_t encodeIntelBcsFill(const struct IntelRcsMapping* maps, unsigned count,
+    const struct IntelBltSurface* dst, struct IntelBltRect rect, unsigned cpp,
+    uint32_t color, uint32_t* words, size_t capacity)
+{
+    struct BltPlane to;
+    if (!words || ((uintptr_t)words & 3) || capacity < 8 ||
+        (cpp != 1 && cpp != 2 && cpp != 4) || !rect.width || !rect.height ||
+        !sizeIntelRcsTables(maps, count) || !plane(maps, count, dst, cpp, true, &to) ||
+        !fits(dst, &to, rect.x, rect.y, rect.width, rect.height)) {
+        return 0;
+    }
+
+    /* KBL PRM vol. 2a pp.1270-1271: XY_COLOR_BLT, solid-pattern copy.
+     * Linear destination pitch is in bytes, as for XY_SRC_COPY_BLT. */
+    unsigned depth = cpp == 4 ? 3 : cpp == 2 ? 1 : 0;
+    unsigned x = rect.x + to.x_offset;
+    words[0] = intelGpuWord(0x54000005U | (cpp == 4 ? 3U << 20 : 0));
+    words[1] = intelGpuWord(depth << 24 | 0xf00000U | to.pitch);
+    words[2] = intelGpuWord(rect.y << 16 | x);
+    words[3] = intelGpuWord((rect.y + rect.height) << 16 | (x + rect.width));
+    words[4] = intelGpuWord((uint32_t)to.address);
+    words[5] = intelGpuWord(to.address >> 32);
+    words[6] = intelGpuWord(cpp == 1 ? color & 255 : cpp == 2 ? color & 65535 : color);
+    words[7] = intelGpuWord(0x05000000); /* MI_BATCH_BUFFER_END */
+    return 8;
+}
+
 size_t encodeIntelBcsFence(const struct IntelRcsRegion* completion, uint32_t offset, uint32_t sequence,
     uint32_t* words, size_t capacity)
 {

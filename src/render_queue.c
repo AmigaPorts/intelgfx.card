@@ -275,6 +275,36 @@ bool submitIntelBcsCopy(struct IntelRcsEngine* engine, unsigned mapping, const s
     return submitCommandQueue(q, engine->regs, mapping, upload, 0, 4 * count);
 }
 
+bool submitIntelBcsFill(struct IntelRcsEngine* engine, unsigned mapping, const struct IntelRcsRegion* upload,
+    const struct IntelBltSurface* dst, struct IntelBltRect rect, unsigned cpp, uint32_t color)
+{
+    if (!engine || !engine->queue || !engine->regs || !engine->gt_wake) {
+        return false;
+    }
+
+    struct IntelRcsQueue* q = engine->queue;
+    if (!q->blitter || !q->enabled || !q->pinned || q->pending || !dst ||
+        mapping >= q->mapping_count || dst->mapping == mapping) {
+        return false;
+    }
+
+    const struct IntelRcsMapping* batch = &q->mappings[mapping];
+    if (batch->writable || !goodRegion(upload, batch->bytes) || upload->physical != batch->physical) {
+        return false;
+    }
+
+    _Alignas(4) uint32_t words[8];
+    size_t count = encodeIntelBcsFill(q->mappings, q->mapping_count, dst, rect, cpp, color, words, 8);
+    if (!count) {
+        return false;
+    }
+
+    for (unsigned i = 0; i < count; ++i) {
+        upload->cpu[i] = words[i];
+    }
+    return submitCommandQueue(q, engine->regs, mapping, upload, 0, 4 * count);
+}
+
 static bool pollCommandQueue(struct IntelRcsQueue* queue, const struct IntelRcsRegisters* regs, unsigned polls)
 {
     if (!queue || !queue->storage.cpu || !regs || !regs->read || !regs->write) {
