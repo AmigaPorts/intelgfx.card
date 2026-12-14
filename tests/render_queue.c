@@ -103,6 +103,11 @@ int main(void)
 #endif
     struct IntelRcsQueue queue = {0};
     struct IntelRcsMapping invalid[2] = {maps[0], maps[1]};
+    const struct IntelRcsMapping high[] = {
+        {(UINT64_C(1) << 47) - 3 * 4096, 0x100000, 4096, true},
+        {(UINT64_C(1) << 47) - 4096, 0x102000, 4096, false}
+    };
+    CHECK(sizeIntelRcsTables(high, 2) == 4 * 4096);
     memset(queue_mem, 0xfa, sizeof(queue_mem));
     memset(table_mem, 0xfa, sizeof(table_mem));
 

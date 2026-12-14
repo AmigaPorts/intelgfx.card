@@ -16,11 +16,73 @@ enum {
     GT_ACK = 0x130044,
     MEDIA_REQUEST = 0xa270,
     MEDIA_ACK = 0x0d88,
+    RPNSWREQ = 0xa008,
+    RPSTAT1 = 0xa01c,
+    RP_STATE_LIMITS = 0x145994,
+    RP_STATE_CAP = 0x145998,
     EXECLIST = 1U << 15,
     RENDER_DOMAIN = 1U << 1,
     REQUEST_ON = 0x10001,
     REQUEST_OFF = 0x10000
 };
+
+/* RP-state capabilities are in 50 MHz units.
+ * The Gen9 request and actual-frequency fields use thirds of that unit.
+ * References: Intel mobile Core datasheet 334659 and the BSD Fuchsia
+ * msd-intel-gen register definitions. RP0 is the factory non-overclocked
+ * maximum. The PCU still controls the actual frequency and power limits. */
+static const uint32_t frequency_mask = UINT32_MAX << 23;
+
+static void requestKblRatedFrequency(struct IntelRcsEngine* engine)
+{
+    const struct IntelRcsRegisters* regs = engine->regs;
+    uint32_t caps = regs->read(regs->owner, RP_STATE_CAP);
+    uint32_t limits = regs->read(regs->owner, RP_STATE_LIMITS);
+    uint32_t request = regs->read(regs->owner, RPNSWREQ);
+    uint32_t actual = regs->read(regs->owner, RPSTAT1);
+    unsigned minimum = (caps >> 16) & 255;
+    unsigned nominal = (caps >> 8) & 255;
+    unsigned maximum = caps & 255;
+    unsigned limit = limits & 255;
+    unsigned target = (limit < maximum ? limit : maximum) * 3;
+
+    if (engine->rps_changed || (caps >> 24) || (limits >> 8) || request == UINT32_MAX ||
+        actual == UINT32_MAX || !minimum || nominal < minimum || nominal > maximum ||
+        limit < nominal || target > 511 || (request >> 23) >= target || (actual >> 23) >= target) {
+        return;
+    }
+
+    engine->rps_before = request;
+    engine->rps_command = (request & ~frequency_mask) | ((uint32_t)target << 23);
+    engine->rps_changed = true;
+    regs->write(regs->owner, RPNSWREQ, engine->rps_command);
+    regs->read(regs->owner, RPNSWREQ);
+}
+
+static bool restoreKblFrequency(struct IntelRcsEngine* engine)
+{
+    if (!engine->rps_changed) {
+        return true;
+    }
+
+    const struct IntelRcsRegisters* regs = engine->regs;
+    uint32_t current = regs->read(regs->owner, RPNSWREQ);
+    if (current == UINT32_MAX) {
+        return false;
+    }
+
+    if ((current & frequency_mask) == (engine->rps_command & frequency_mask)) {
+        uint32_t restore = (current & ~frequency_mask) | (engine->rps_before & frequency_mask);
+        regs->write(regs->owner, RPNSWREQ, restore);
+        current = regs->read(regs->owner, RPNSWREQ);
+        if (current == UINT32_MAX || (current & frequency_mask) != (restore & frequency_mask)) {
+            return false;
+        }
+    }
+
+    engine->rps_changed = false;
+    return true;
+}
 
 static bool waitBits(const struct IntelRcsRegisters* regs, uint32_t reg, uint32_t mask,
     uint32_t expected, unsigned polls)
@@ -178,6 +240,11 @@ static bool closeEngine(struct IntelRcsEngine* engine, unsigned polls)
         engine->reset_requested = false;
     }
 
+    if (engine->rps_changed && (!wakeDomain(engine, INTEL_WAKE_GT, &engine->gt_wake, polls) ||
+        !restoreKblFrequency(engine))) {
+        return false;
+    }
+
     if (!releaseResetPower(engine, polls, true) || !sleepDomain(engine, INTEL_WAKE_RENDER, &engine->render.requested, polls)) {
         return false;
     }
@@ -271,6 +338,25 @@ bool closeIntelBcsEngine(struct IntelRcsEngine* engine, unsigned polls)
     return engine && (!engine->queue || engine->queue->blitter) && closeEngine(engine, polls);
 }
 
+static uint8_t findKblWritebackPolicy(const struct IntelRcsRegisters* regs)
+{
+    /* KBL PRM volume 5, Memory Object Control State. Use the existing
+     * firmware LLC/L3 writeback policy, with allocation and no cache skip. */
+    for (unsigned slot = 2; slot < 62; ++slot) {
+        uint32_t outer = regs->read(regs->owner, 0xc800 + 4 * slot);
+        if (outer != 0x3b) {
+            continue;
+        }
+
+        uint32_t pair = regs->read(regs->owner, 0xb020 + 4 * (slot / 2));
+        if (((pair >> (16 * (slot & 1))) & 0xffff) == 0x30) {
+            return slot;
+        }
+    }
+
+    return 0;
+}
+
 bool qualifyIntelKblCache(struct IntelRcsEngine* engine, uint16_t device, uint8_t revision, unsigned polls)
 {
     /* 8086:5917 revision 7 is the Kaby Lake GT2 G0 stepping. */
@@ -283,9 +369,10 @@ bool qualifyIntelKblCache(struct IntelRcsEngine* engine, uint16_t device, uint8_
     struct IntelRcsQueue* queue = engine->queue;
     const struct IntelRcsRegisters* regs = engine->regs;
     queue->uncached_mocs = 0;
+    queue->constant_mocs = 0;
     /* The outer GFX MOCS registers use GT wake. L3CNTLREG and the two
      * packed LNCF entries use the already-held render wake. */
-    uint8_t index = 0;
+    uint8_t index = 0, constant_index = 0;
     if (wakeDomain(engine, INTEL_WAKE_GT, &engine->gt_wake, polls)) {
         uint32_t partition = regs->read(regs->owner, 0x7034);
         uint32_t pair = regs->read(regs->owner, 0xb024);
@@ -302,11 +389,16 @@ bool qualifyIntelKblCache(struct IntelRcsEngine* engine, uint16_t device, uint8_
                 }
             }
         }
+        if (index) {
+            constant_index = findKblWritebackPolicy(regs);
+            requestKblRatedFrequency(engine);
+        }
     }
 
     if (!sleepDomain(engine, INTEL_WAKE_GT, &engine->gt_wake, polls)) {
         return false;
     }
     queue->uncached_mocs = index;
+    queue->constant_mocs = constant_index;
     return index != 0;
 }

@@ -23,7 +23,8 @@ static const uint32_t guard = 0xc3c3c3c3;
 
 struct SubmitTrace {
     unsigned writes, acknowledged;
-    uint32_t gt, partition, l3, outer[2];
+    uint32_t gt, render, partition, l3, outer[2], caps, limits, request, actual;
+    unsigned frequency_writes;
     bool retired;
 };
 
@@ -31,11 +32,16 @@ static uint32_t readReg(void* data, uint32_t reg)
 {
     const struct SubmitTrace* trace = data;
     switch (reg) {
+        case 0x0d84: return trace->render;
         case 0x130044: return trace->gt;
         case 0x7034: return trace->partition;
         case 0xb024: return trace->l3;
         case 0xc808: return trace->gt ? trace->outer[0] : UINT32_MAX;
         case 0xc80c: return trace->gt ? trace->outer[1] : UINT32_MAX;
+        case 0x145998: return trace->gt ? trace->caps : UINT32_MAX;
+        case 0x145994: return trace->gt ? trace->limits : UINT32_MAX;
+        case 0xa008: return trace->gt ? trace->request : UINT32_MAX;
+        case 0xa01c: return trace->gt ? trace->actual : UINT32_MAX;
         case 0x229c:
             return 0x8000;
         case 0x2080:
@@ -62,8 +68,14 @@ static uint32_t readReg(void* data, uint32_t reg)
 
 static void writeReg(void* data, uint32_t reg, uint32_t value)
 {
+    struct SubmitTrace* trace = data;
     if (reg == 0xa188) {
-        ((struct SubmitTrace*)data)->gt = value & 1;
+        trace->gt = value & 1;
+    } else if (reg == 0xa278) {
+        trace->render = value & 1;
+    } else if (reg == 0xa008 && trace->gt && trace->render) {
+        trace->request = value;
+        ++trace->frequency_writes;
     } else if (reg == 0x2230) {
         ++((struct SubmitTrace*)data)->writes;
     } else if (reg == 0x23a0) {
@@ -205,6 +217,48 @@ int checkIntelOffscreenProgram(const struct IntelLinkedColor* program)
     CHECK(qualifyIntelKblCache(&engine, 0x5917, 7, 1) && queue.uncached_mocs == 3 && !trace.gt);
     trace.outer[1] = 0x38;
     CHECK(qualifyIntelKblCache(&engine, 0x5917, 7, 1) && queue.uncached_mocs == 2 && !trace.gt);
+
+    struct IntelRcsQueue rp_queue = queue;
+    struct IntelRcsEngine rp_engine = {.regs = &regs, .queue = &rp_queue, .render = {.requested = true}};
+    rp_engine.private_power.domain[INTEL_WAKE_RENDER].users = 1;
+    trace.render = 1;
+    trace.caps = 0x00060617;
+    trace.limits = 5;
+    trace.actual = 0x03000000;
+    trace.request = 0x03018000;
+    CHECK(qualifyIntelKblCache(&rp_engine, 0x5917, 7, 1) && trace.frequency_writes == 0);
+
+    trace.limits = 255;
+    CHECK(qualifyIntelKblCache(&rp_engine, 0x5917, 7, 1) &&
+        trace.request == 0x22818000 && rp_engine.rps_command == trace.request &&
+        trace.frequency_writes == 1 && !trace.gt);
+    CHECK(closeIntelRcsEngine(&rp_engine, 1) && trace.request == 0x03018000 &&
+        !rp_engine.rps_changed && trace.frequency_writes == 2 &&
+        !trace.gt && !trace.render && !rp_queue.pinned);
+
+    rp_queue = queue;
+    rp_engine = (struct IntelRcsEngine){.regs = &regs, .queue = &rp_queue, .render = {.requested = true}};
+    rp_engine.private_power.domain[INTEL_WAKE_RENDER].users = 1;
+    trace.render = 1;
+    trace.limits = 12;
+    CHECK(qualifyIntelKblCache(&rp_engine, 0x5917, 7, 1) &&
+        trace.request == 0x12018000 && rp_engine.rps_command == trace.request &&
+        trace.frequency_writes == 3 && !trace.gt);
+    CHECK(closeIntelRcsEngine(&rp_engine, 1) && trace.request == 0x03018000 &&
+        !rp_engine.rps_changed && trace.frequency_writes == 4 &&
+        !trace.gt && !trace.render && !rp_queue.pinned);
+
+    // Never overwrite a newer power request made by another owner.
+    rp_queue = queue;
+    rp_engine = (struct IntelRcsEngine){.regs = &regs, .queue = &rp_queue, .render = {.requested = true}};
+    rp_engine.private_power.domain[INTEL_WAKE_RENDER].users = 1;
+    trace.render = 1;
+    CHECK(qualifyIntelKblCache(&rp_engine, 0x5917, 7, 1) && trace.frequency_writes == 5);
+    trace.request = 0x09018000;
+    CHECK(closeIntelRcsEngine(&rp_engine, 1) && trace.request == 0x09018000 &&
+        !rp_engine.rps_changed && trace.frequency_writes == 5 && !trace.gt && !trace.render);
+    trace.caps = 0;
+
     memset(state_page, 0xc3, sizeof(state_page));
 #define PREPARE() prepareIntelKblColorContext(&queue, &regs, 0x5917, 4, &state, 1)
     CHECK(!prepareIntelKblColorContext(&queue, &regs, 0x5912, 4, &state, 1));
@@ -492,6 +546,29 @@ static int checkDrawConstants(const struct IntelLinkedColor* original)
     }
     CHECK(seen == 15);
 
+    static _Alignas(4) uint32_t direct_heap[sizeof(heap) / sizeof(*heap)];
+    static _Alignas(4) uint32_t direct_commands[1026];
+    memset(direct_heap, 0xc3, sizeof(direct_heap));
+    memset(direct_commands, 0xc3, sizeof(direct_commands));
+    batch.upload.cpu = direct_heap + 1;
+    CHECK(encodeIntelOffscreenDrawTo(&queue, &batch, &color, &draw, &program, &limits,
+        false, direct_commands + 1, count - 1) == count);
+    for (unsigned i = 0; i < sizeof(direct_heap) / sizeof(*direct_heap); ++i) {
+        CHECK(direct_heap[i] == guard);
+    }
+    for (unsigned i = 0; i < sizeof(direct_commands) / sizeof(*direct_commands); ++i) {
+        CHECK(direct_commands[i] == guard);
+    }
+    CHECK(encodeIntelOffscreenDrawTo(&queue, &batch, &color, &draw, &program, &limits,
+        false, direct_commands + 1, count) == count);
+    CHECK(!memcmp(direct_commands + 1, words, count * sizeof(*words)));
+    CHECK(direct_commands[0] == guard && direct_commands[count + 1] == guard);
+    for (unsigned i = 0; i < count; ++i) {
+        CHECK(direct_heap[i + 1] == guard);
+    }
+    CHECK(!memcmp(direct_heap + 1 + count, words + count, sizeof(heap) - (count + 1) * sizeof(*words)));
+    batch.upload.cpu = heap + 1;
+
     vertex[0] = fragment.word = 0;
     CHECK(intelGpuWord(words[4096]) == 0x3f800000 && intelGpuWord(words[4096 + 16]) == 0x3f800000);
     for (unsigned i = 4; i < 16; ++i) {
@@ -501,6 +578,14 @@ static int checkDrawConstants(const struct IntelLinkedColor* original)
         CHECK(!words[4096 + i]);
     }
     CHECK(words[4096 + 32] == guard && heap[0] == guard && heap[5 * 1024 + 1] == guard);
+    CHECK((intelGpuWord(words[1024 + 2048 / 4 + 1]) >> 25) == 2);
+    CHECK((intelGpuWord(words[1024 + 2112 / 4 + 1]) >> 25) == 2);
+    queue.constant_mocs = 9;
+    CHECK(ENCODE() == count);
+    CHECK((intelGpuWord(words[1024 + 2048 / 4 + 1]) >> 25) == 9);
+    CHECK((intelGpuWord(words[1024 + 2112 / 4 + 1]) >> 25) == 9);
+    CHECK(intelGpuWord(words[1024 + 1]) == intelGpuWord(direct_heap[1 + 1024 + 1]));
+    CHECK(!words[4096] && !words[4096 + 16]);
     puts("Gen9 VS/PS uniform tables, per-draw snapshots, endian conversion and guards passed");
 #undef ENCODE
     return 1;

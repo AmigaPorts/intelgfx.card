@@ -15,8 +15,8 @@ struct IntelBltRect {
 };
 
 /* Linear, uncompressed surfaces in the owner's uncached VRAM mappings.
- * Source and destination use the same bytes per pixel. An aliased pair
- * needs a disjoint, writable scratch mapping. No command is written unless
+ * Source and destination use the same bytes per pixel. Overlapping views
+ * outside a shared pixel grid need disjoint scratch. No command is written unless
  * the complete transfer fits. These packets are exclusive to BlitterCS. */
 size_t encodeIntelBcsCopy(const struct IntelRcsMapping* mappings, unsigned count,
     const struct IntelBltSurface* src, const struct IntelBltSurface* dst,

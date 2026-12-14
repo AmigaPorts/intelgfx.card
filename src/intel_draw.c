@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "intel_draw.h"
 #include "programmable.h"
+#include "render_memory.h"
 typedef unsigned int GLenum;
 typedef float GLfloat;
 #define GL_BOOL                           0x8B56
@@ -78,15 +79,17 @@ static GLfloat component(const UBYTE *p, GLenum type, BOOL normalized)
         int value = (int16_t)bits;
         return normalized ? (value == INT16_MIN ? -1.0f : value / 32767.0f) : (GLfloat)value;
     }
-    if (type == GL_FIXED) {
-        int32_t value;
-        __builtin_memcpy(&value, p, sizeof(value));
-        return value / 65536.0f;
-    }
-
-    GLfloat value;
+    // prepareSources has validated the remaining integer format as GL_FIXED.
+    int32_t value;
     __builtin_memcpy(&value, p, sizeof(value));
-    return value;
+    return value / 65536.0f;
+}
+
+static inline uint32_t floatWord(const UBYTE* data)
+{
+    uint32_t bits;
+    __builtin_memcpy(&bits, data, sizeof(bits));
+    return intelGpuWord(bits);
 }
 
 struct Source {
@@ -277,6 +280,18 @@ static struct IntelStencilFace stencilFace(const struct RTG3DStencilFace* face)
     };
 }
 
+#ifdef INTEL_GPU_DIAGNOSTICS
+static LONG drawAllocationFailed(const struct IntelDrawTarget* target, enum IntelDrawAllocation site)
+{
+    if (target->cache) {
+        ++target->cache->failures[site];
+    }
+    return RTG3D_NO_MEMORY;
+}
+#else
+#define drawAllocationFailed(target, site) RTG3D_NO_MEMORY
+#endif
+
 LONG queueIntelCommand(const struct IntelDrawTarget *target, const struct RTG3DDraw *draw,
     const struct IntelDrawInput *input, uint64_t *ticket)
 {
@@ -294,7 +309,8 @@ LONG queueIntelCommand(const struct IntelDrawTarget *target, const struct RTG3DD
 
     const struct RTG3DRasterState *r = draw->raster;
     if ((draw->target && draw->target->depthStencil) || draw->instanceCount != 1 || draw->bindings->storageCount ||
-        (r->flags & ~(RTG3D_RASTER_SCISSOR | RTG3D_RASTER_DEPTH_TEST | RTG3D_RASTER_DEPTH_WRITE | RTG3D_RASTER_STENCIL | RTG3D_RASTER_BLEND | RTG3D_RASTER_CULL)) ||
+        (r->flags & ~(RTG3D_RASTER_SCISSOR | RTG3D_RASTER_DEPTH_TEST | RTG3D_RASTER_DEPTH_WRITE |
+            RTG3D_RASTER_STENCIL | RTG3D_RASTER_BLEND | RTG3D_RASTER_CULL | RTG3D_RASTER_DEPTH_BIAS)) ||
         r->colorWriteMask > 15 || !(r->depthNear >= 0 && r->depthNear <= 1) || !(r->depthFar >= 0 && r->depthFar <= 1) ||
         r->viewport.width > 16384 || r->viewport.height > 16384)
         return RTG3D_UNSUPPORTED;
@@ -317,7 +333,7 @@ LONG queueIntelCommand(const struct IntelDrawTarget *target, const struct RTG3DD
         case GL_TRIANGLE_STRIP:
         case GL_TRIANGLE_FAN:
             if (draw->count > UINT32_MAX / 3)
-                return RTG3D_NO_MEMORY;
+                return drawAllocationFailed(target, INTEL_DRAW_ALLOCATION_RANGE);
             count = draw->count > 2 ? 3 * (draw->count - 2) : 0;
             break;
         default:
@@ -348,7 +364,7 @@ LONG queueIntelCommand(const struct IntelDrawTarget *target, const struct RTG3DD
     if (!count || !r->viewport.width || !r->viewport.height || native.x0 >= native.x1 || native.y0 >= native.y1)
         return RTG3D_OK;
     if (count > INT32_MAX / (16 * slots))
-        return RTG3D_NO_MEMORY;
+        return drawAllocationFailed(target, INTEL_DRAW_ALLOCATION_RANGE);
 
     struct IntelRasterOptions raster = {
         .tests = {.depth_test = (r->flags & RTG3D_RASTER_DEPTH_TEST) != 0,
@@ -361,6 +377,25 @@ LONG queueIntelCommand(const struct IntelDrawTarget *target, const struct RTG3DD
         .cull_front = cull_front, .cull_back = cull_back,
         .depth_near = r->depthNear, .depth_far = r->depthFar
     };
+
+    if (r->flags & RTG3D_RASTER_DEPTH_BIAS) {
+        if (r->size < sizeof(struct RTG3DDepthBiasRaster)) {
+            return RTG3D_INVALID;
+        }
+
+        const struct RTG3DDepthBiasRaster* bias = (const struct RTG3DDepthBiasRaster*)r;
+        // The D24 fixed-point depth bias uses half a GL depth unit per
+        // hardware constant unit. The slope term already has GL units.
+        float constant = bias->units * 2.0f;
+        if (!__builtin_isfinite(constant) || !__builtin_isfinite(bias->factor)) {
+            return RTG3D_INVALID;
+        }
+
+        raster.depth_bias = true;
+        raster.depth_offset_constant = constant;
+        raster.depth_offset_scale = bias->factor;
+    }
+
     bool viewport = r->viewport.x || r->viewport.y || r->viewport.width != target->width ||
         r->viewport.height != target->height;
     if (viewport) {
@@ -381,7 +416,8 @@ LONG queueIntelCommand(const struct IntelDrawTarget *target, const struct RTG3DD
         return RTG3D_UNSUPPORTED;
     }
 
-    bool use_raster = viewport || cull_front || cull_back || blending || raster.tests.depth_test || raster.tests.stencil_test ||
+    bool use_raster = viewport || cull_front || cull_back || blending || raster.depth_bias ||
+        raster.tests.depth_test || raster.tests.stencil_test ||
         r->colorWriteMask != 15 || r->depthNear != 0 || r->depthFar != 1;
     for (unsigned i = 0; input->mip_modes && i < input->sampler_count; ++i) {
         raster.mip_modes[i] = input->mip_modes[i];
@@ -391,10 +427,13 @@ LONG queueIntelCommand(const struct IntelDrawTarget *target, const struct RTG3DD
         if (target->image) return RTG3D_UNSUPPORTED;
         uint32_t checked[4];
         if (!encodeIntelDepthState(&raster.tests, checked, 4)) return RTG3D_INVALID;
-        if (!prepareIntelDepthTarget(target->context)) return RTG3D_NO_MEMORY;
+        if (!prepareIntelDepthTarget(target->context)) return drawAllocationFailed(target, INTEL_DRAW_ALLOCATION_DEPTH);
     }
     native.vertices = findGeometry(target, draw);
     if (native.vertices) {
+#ifdef INTEL_GPU_DIAGNOSTICS
+        ++target->cache->hits;
+#endif
         *ticket = target->image ? queueIntelColorRaster(target->context, target->image, &native, use_raster ? &raster : NULL) :
             use_raster ? queueIntelRaster(target->context, &native, &raster) : target->api->queue(target->context, &native);
         return *ticket ? RTG3D_OK : RTG3D_BUSY;
@@ -409,23 +448,33 @@ LONG queueIntelCommand(const struct IntelDrawTarget *target, const struct RTG3DD
     rc = getIndices(draw, input, &indices, &index_bytes);
     if (rc)
         return rc;
-    struct ExecBase *SysBase = target->exec;
-    /* Use the index buffer to reuse vertex shader results. Very sparse
-     * source indices retain the expanded representation to bound storage. */
-    ULONG min = UINT32_MAX, max = 0;
-    ULONG index_count = 0, packed_count = count, storage = count * slots * 16;
-    if (indices || draw->primitive != GL_TRIANGLES) {
-        ULONG used = draw->primitive == GL_TRIANGLES ? count : draw->count;
-        if (indices) {
-            for (ULONG i = 0; i < used; ++i) {
-                ULONG index = elementIndex(indices + i * index_bytes, index_bytes);
-                if (index < min) min = index;
-                if (index > max) max = index;
-            }
-        } else {
-            min = 0;
-            max = used - 1;
+    /* Validate the accessed range before reserving GPU memory. Instanced
+     * attributes read checked element zero for this single-instance draw. */
+    ULONG used = draw->primitive == GL_TRIANGLES ? count : draw->count;
+    ULONG min = 0, max = used - 1;
+    if (indices) {
+        min = UINT32_MAX;
+        max = 0;
+        for (ULONG i = 0; i < used; ++i) {
+            ULONG index = elementIndex(indices + i * index_bytes, index_bytes);
+            if (index < min) min = index;
+            if (index > max) max = index;
         }
+    }
+
+    int64_t base = indices ? (int64_t)draw->baseVertex : (int64_t)draw->first;
+    int64_t low = base + min, high = base + max;
+    for (unsigned i = 0; i < slots; ++i) {
+        if (sources[i].stride && (low < 0 || high > sources[i].last)) {
+            return RTG3D_INVALID;
+        }
+    }
+
+    /* Keep dense source indices to reuse vertex shader results. Expand
+     * sparse indices only when that needs less vertex storage. */
+    ULONG index_count = 0, packed_count = count, storage = count * slots * 16;
+    ULONG maximum_index = 0;
+    if (indices || draw->primitive != GL_TRIANGLES) {
         ULONG delta = max - min;
         unsigned width = delta <= UINT8_MAX ? 1 : delta <= UINT16_MAX ? 2 : 4;
         uint64_t indexed_bytes = ((uint64_t)delta + 1) * slots * 16 + (((uint64_t)width * count + 3) & ~UINT64_C(3));
@@ -433,48 +482,81 @@ LONG queueIntelCommand(const struct IntelDrawTarget *target, const struct RTG3DD
             storage = indexed_bytes;
             packed_count = delta + 1;
             index_count = count;
-        }
-    }
-    FLOAT *vertices = AllocVec(packed_count * slots * 16, MEMF_ANY);
-    if (!vertices) return RTG3D_NO_MEMORY;
-    for (ULONG row = 0; row < packed_count; ++row) {
-        ULONG vertex = index_count ? min + row : sourceVertex(draw->primitive, row);
-        int64_t index = indices ? (index_count ? (int64_t)vertex : (int64_t)elementIndex(indices + vertex * index_bytes, index_bytes)) +
-            draw->baseVertex : (int64_t)draw->first + vertex;
-        for (unsigned i = 0; i < slots; ++i) {
-            const struct Source *s = &sources[i];
-            /* A single-instance draw fetches element zero from any divided
-             * attribute, including the frontend's retained constant buffer. */
-            int64_t source = s->stride ? index : 0;
-            if (source < 0 || source > s->last) {
-                FreeVec(vertices);
-                return RTG3D_INVALID;
-            }
-            const UBYTE *p = s->data + (ULONG)source * s->stride;
-            FLOAT *out = vertices + (row * slots + i) * 4;
-            for (unsigned j = 0; j < 4; ++j)
-                out[j] = j < s->components ? component(p + j * s->width, s->type, s->normalized) : (j == 3);
+            maximum_index = delta;
         }
     }
 
-    uint32_t *order = index_count ? AllocVec(index_count * sizeof(*order), MEMF_ANY) : NULL;
-    if (index_count && !order) {
-        FreeVec(vertices);
-        return RTG3D_NO_MEMORY;
-    }
-    for (ULONG i = 0; i < index_count; ++i) {
-        ULONG source = sourceVertex(draw->primitive, i);
-        order[i] = (indices ? elementIndex(indices + source * index_bytes, index_bytes) : source) - min;
-    }
-    for (;;) {
-        native.vertices = index_count ? uploadIntelIndexedVertices(target->context, vertices, packed_count, slots, order, index_count) :
-            target->api->uploadVertices(target->context, vertices, packed_count, slots);
-        if (native.vertices || !target->cache || !target->cache->count) break;
+    struct IntelVertexUpload upload;
+    while (!allocIntelVertexUpload(target->context, packed_count, slots, index_count, maximum_index, &upload)) {
+        if (!target->cache || !target->cache->count) {
+#ifdef INTEL_GPU_DIAGNOSTICS
+            if (target->cache && storage > target->cache->failedBytes) {
+                target->cache->failedBytes = storage;
+            }
+#endif
+            return drawAllocationFailed(target, INTEL_DRAW_ALLOCATION_VERTEX_REGION);
+        }
         evictGeometry(target);
     }
-    FreeVec(order);
-    FreeVec(vertices);
-    if (!native.vertices) return RTG3D_NO_MEMORY;
+
+    /* The draw owns the reserved upload until it is handed to the queue.
+     * Each aligned dword is emitted in the GPU's native byte order. */
+    volatile uint32_t* output = upload.words;
+    for (ULONG row = 0; row < packed_count; ++row) {
+        ULONG index;
+        if (index_count) {
+            index = (ULONG)low + row;
+        } else {
+            ULONG vertex = sourceVertex(draw->primitive, row);
+            index = (ULONG)base + (indices ? elementIndex(indices + vertex * index_bytes, index_bytes) : vertex);
+        }
+
+        for (unsigned i = 0; i < slots; ++i) {
+            const struct Source* source = &sources[i];
+            const UBYTE* data = source->data + index * source->stride;
+            if (source->type == GL_FLOAT) {
+                // The GPU already consumes IEEE binary32. Preserve the bits,
+                // including signed zero, even for packed, unaligned arrays.
+                *output++ = floatWord(data);
+                *output++ = source->components >= 2 ? floatWord(data + 4) : 0;
+                *output++ = source->components >= 3 ? floatWord(data + 8) : 0;
+                *output++ = source->components == 4 ? floatWord(data + 12) : intelGpuWord(0x3f800000);
+                continue;
+            }
+
+            for (unsigned j = 0; j < 4; ++j) {
+                union { GLfloat value; uint32_t bits; } word = {
+                    .value = j < source->components ? component(data + j * source->width, source->type,
+                        source->normalized) : (j == 3)
+                };
+                *output++ = intelGpuWord(word.bits);
+            }
+        }
+    }
+
+    unsigned indices_per_word = sizeof(uint32_t) / upload.index_width;
+    for (ULONG i = 0; i < index_count; i += indices_per_word) {
+        uint32_t word = 0;
+        for (unsigned j = 0; j < indices_per_word && j < index_count - i; ++j) {
+            ULONG vertex = sourceVertex(draw->primitive, i + j);
+            ULONG index = (indices ? elementIndex(indices + vertex * index_bytes, index_bytes) : vertex) - min;
+            word |= index << (8 * upload.index_width * j);
+        }
+        *output++ = intelGpuWord(word);
+    }
+    if (!publishIntelVertexUpload(target->context, &upload)) {
+        return drawAllocationFailed(target, INTEL_DRAW_ALLOCATION_VERTEX_REGION);
+    }
+    native.vertices = upload.vertices;
+
+#ifdef INTEL_GPU_DIAGNOSTICS
+    if (target->cache) {
+        ++target->cache->uploads;
+        if (storage > target->cache->largest) {
+            target->cache->largest = storage;
+        }
+    }
+#endif
     *ticket = target->image ? queueIntelColorRaster(target->context, target->image, &native, use_raster ? &raster : NULL) :
             use_raster ? queueIntelRaster(target->context, &native, &raster) : target->api->queue(target->context, &native);
     if (!*ticket || !rememberGeometry(target, draw, native.vertices, storage)) {
@@ -511,20 +593,37 @@ LONG packIntelDrawUniforms(const struct IntelProgramReflection *reflection, cons
         if (layout->uniform_words[s])
             for (unsigned j = 0; j < layout->uniform_words[s]; ++j) stage[s][j] = 0;
     }
+    ULONG next_record = 0;
+    ULONG skipped_end = 0;
+
     for (ULONG i = 0; i < bindings->uniformCount; ++i) {
         const struct RTG3DUniform *v = &bindings->uniforms[i];
         if (!v->values || v->location < 0 || !v->elements)
             return RTG3D_INVALID;
+
+        ULONG location = (ULONG)v->location;
+        if (location < skipped_end) {
+            next_record = 0;
+            skipped_end = 0;
+        }
+
         struct IntelProgramSymbol symbol;
         ULONG e = 0;
-        for (ULONG j = 0; ; ++j) {
-            if (j == reflection->count || !getIntelProgramSymbol(reflection, j, &symbol))
+        for (;;) {
+            if (!getIntelProgramSymbol(reflection, next_record++, &symbol))
                 return RTG3D_INVALID;
-            if (symbol.kind == INTEL_PROGRAM_ATTRIBUTE || (ULONG)v->location < symbol.location)
+            if (symbol.kind == INTEL_PROGRAM_ATTRIBUTE)
                 continue;
-            e = (ULONG)v->location - symbol.location;
-            if (e < symbol.array_size)
+
+            // Reflection validates these ranges as 16-bit locations. A later
+            // lookup can skip this prefix only if none of its ranges can match.
+            ULONG end = symbol.location + symbol.array_size;
+            if (end > skipped_end)
+                skipped_end = end;
+            if (location >= symbol.location && location < end) {
+                e = location - symbol.location;
                 break;
+            }
         }
         if (symbol.kind == INTEL_PROGRAM_SAMPLER) {
             if (v->elements > symbol.array_size - e || v->elements > UINT32_MAX / 4 || v->byteCount != 4 * v->elements)

@@ -16,7 +16,7 @@ struct RTGShaderContext {
     ULONG serial, age;
 #ifdef INTEL_GPU_DIAGNOSTICS
     ULONG textureBytes, textureLargest, textureEvictions, textureFails, mipUploads;
-    ULONG draws[7];
+    ULONG draws[7], colorFails, textureArenaFallbacks;
 #endif
     struct RTGProgram *programs;
     struct RTGBuffer *buffers;

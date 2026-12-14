@@ -29,6 +29,8 @@ struct IntelRasterOptions {
     uint8_t color_mask;
     bool front_ccw, cull_front, cull_back;
     float depth_near, depth_far;
+    bool depth_bias;
+    float depth_offset_constant, depth_offset_scale;
 };
 
 bool encodeIntelDepthState(const struct IntelDepthState* state, uint32_t* words, size_t count);

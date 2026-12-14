@@ -71,7 +71,8 @@ static bool executeCopy(struct Device* d, const uint32_t* cmd)
         return false;
     }
 
-    if ((src >> 12) == (dst >> 12)) {
+    bool same_grid = src == dst && src_pitch == dst_pitch;
+    if (!same_grid && (src >> 12) == (dst >> 12)) {
         for (unsigned source_row = 0; source_row < rows; ++source_row) {
             unsigned source_start = from + source_row * src_pitch;
 
@@ -89,8 +90,9 @@ static bool executeCopy(struct Device* d, const uint32_t* cmd)
     const uint8_t* source = command + ((src & ~4095U) - 0x10000) + from;
     uint8_t* target = (uint8_t*)command + ((dst & ~4095U) - 0x10000) + to;
     if (d->fault != DROP_COPY) {
-        for (unsigned row = 0; row < rows; ++row) {
-            memcpy(target + row * dst_pitch, source + row * src_pitch, bytes);
+        for (unsigned i = 0; i < rows; ++i) {
+            unsigned row = same_grid && sy < dy ? rows - 1 - i : i;
+            memmove(target + row * dst_pitch, source + row * src_pitch, bytes);
         }
     }
     return true;
@@ -211,8 +213,8 @@ static int testBoardCopies(void)
         verifyIntelBcsFixture(&queue, &engine, &regs, maps, &workspace, 3, &report);
         CHECK(!device.invalid_access && queue.pinned && queue.enabled);
         if (fault == GOOD) {
-            CHECK(report.step == INTEL_FIXTURE_COMPLETE && report.sequence == 9 &&
-                report.checked == 27648 && !report.wrong && device.writes == 36);
+            CHECK(report.step == INTEL_FIXTURE_COMPLETE && report.sequence == 12 &&
+                report.checked == 36864 && !report.wrong && device.writes == 48);
         } else if (fault == CANCEL) {
             CHECK(queue.pending && queue.enabled && !report.sequence);
             ++device.hws;
@@ -239,7 +241,7 @@ static int testBoardCopies(void)
         CHECK(payload[0] == 0x958db710 && payload[end] == 0xd42941ce);
     }
 
-    puts("P96 blitter probe model: 9 copy passes and 27648 VRAM words verified; "
+    puts("P96 blitter probe model: 12 copy passes and 36864 VRAM words verified; "
         "short workspace, missing copy, corrupt guard and pending-fence recovery exercised");
     return 0;
 }
@@ -300,7 +302,7 @@ int main(void)
         const struct IntelBltSurface* to = overlap ? &source : &dest;
         _Alignas(4) uint32_t expected[26];
         size_t length = encodeIntelBcsCopy(maps, 3, &source, to, rect, 3, 3, 4, 2, expected, 26);
-        CHECK(length == (overlap ? 26U : 11U));
+        CHECK(length == 11U);
         CHECK(submitIntelBcsCopy(&engine, 0, &upload, &source, to, rect, 3, 3, 4, 2));
         CHECK(!memcmp(batch, expected, length * 4) && q.pending && q.sequence == sequence);
         CHECK(d.writes == sequence * 4 && !d.elsp[0] && !d.elsp[1] && d.elsp[2] == 5 && d.elsp[3] == 0x310119);

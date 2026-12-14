@@ -329,14 +329,14 @@ static bool runOwnerFixture(struct IntelOwnerFixture* f, struct IntelGraphics* h
         return false;
     }
     const struct IntelUploadBudget budget = {
-        .instructions = 4096, .vertices = 4096, .texels = 4096, .uniforms = uniforms ? 128 : 0
+        .instructions = 4096, .vertices = 4096, .texels = 4096, .uniforms = uniforms ? 128 : 0, .programs = 4096
     };
     struct IntelRenderOwner* o = &f->owner;
     r->id = INTEL_FIXTURE_ID;
     r->step = INTEL_FIXTURE_ALLOC;
     f->client = FindTask(NULL);
     f->allocated = board->AllocCardMem(board, 2 * PAGE + 63, FALSE, FALSE, 0, NULL, RGBFB_NONE);
-    if (!f->allocated || !openIntelRenderOwner(o,hardware,fb,board,&budget,POLLS)) {
+    if (!f->allocated || !openIntelRenderOwner(o, hardware, fb, board, &budget, NULL, POLLS)) {
         return false;
     }
     volatile uint32_t* page = (volatile uint32_t*)(((uintptr_t)f->allocated + 63) & ~(uintptr_t)63);
@@ -347,8 +347,9 @@ static bool runOwnerFixture(struct IntelOwnerFixture* f, struct IntelGraphics* h
     }
     f->image = (struct RenderInfo){.Memory=(void*)(page + TARGET_SKIP/4), .BytesPerRow=PITCH, .RGBFormat=RGBFB_R8G8B8A8};
     f->target = (struct IntelP96Target){{INTEL_RESOURCE_TARGET,1,releaseOwnerGeneration},&f->image,WIDTH,HEIGHT,NULL};
-    f->program = (struct IntelP96Program){{INTEL_RESOURCE_PROGRAM,1,releaseOwnerGeneration},
-        {.vs={texture_vs,sizeof(texture_vs),2}, .ps8={texture_ps8,sizeof(texture_ps8),4},
+    f->program = (struct IntelP96Program){
+        .generation = {INTEL_RESOURCE_PROGRAM, 1, releaseOwnerGeneration},
+        .linked = {.vs={texture_vs,sizeof(texture_vs),2}, .ps8={texture_ps8,sizeof(texture_ps8),4},
         .ps16={texture_ps16,sizeof(texture_ps16),6}, .vs_read_length=1, .vue_slots=3,
         .first_pair=1,.input_count=1,.barycentric_modes=1,.vector_mask=true,.texture_count=1}};
     if (program) {

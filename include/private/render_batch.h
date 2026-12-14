@@ -7,6 +7,11 @@
 #include "render_queue.h"
 #include "render_target.h"
 
+enum {
+    INTEL_DRAW_SECOND_PASS_WORDS = 6 + 21 + 4 + 2 + 2 + 7,
+    INTEL_DRAW_MAX_WORDS = 432 + INTEL_DRAW_SECOND_PASS_WORDS
+};
+
 struct IntelDrawConstants {
     const uint32_t* data[2]; /* Native-endian VS/PS uniform words. */
     unsigned words[2];
@@ -24,6 +29,8 @@ struct IntelOffscreenBatch {
     const struct IntelTextureBinding* textures;
     unsigned texture_count;
     const struct IntelDrawConstants* constants;
+    unsigned instruction_mapping;
+    uint32_t instruction_offset, instruction_bytes;
 };
 
 /* Serialized card owner only, after Gen9 context workarounds, L3/MOCS and
@@ -40,3 +47,10 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
     const struct IntelOffscreenBatch* buffers, const struct IntelRenderSurface* target,
     const struct IntelVertexDraw* draw, const struct IntelLinkedColor* program, const struct IntelUrbLimits* limits,
     bool flip_y);
+
+/* Use a separate command destination while maintaining the draw's private state
+ * heap. If capacity is insufficient, return the required words without writing. */
+size_t encodeIntelOffscreenDrawTo(const struct IntelRcsQueue* queue,
+    const struct IntelOffscreenBatch* buffers, const struct IntelRenderSurface* target,
+    const struct IntelVertexDraw* draw, const struct IntelLinkedColor* program, const struct IntelUrbLimits* limits,
+    bool flip_y, volatile uint32_t* commands, size_t capacity);

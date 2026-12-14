@@ -100,15 +100,41 @@ size_t encodeIntelBcsCopy(const struct IntelRcsMapping* maps, unsigned count,
         return 0;
     }
 
-    bool stage = rectanglesOverlap(&from, &to, r, x, y, cpp);
+    // XY_SRC_COPY_BLT chooses X and Y traversal from the coordinates when
+    // the GPU bases match (KBL PRM vol. 2a, p. 1325). Both views must also
+    // use the same rows after accounting for the 64-byte base alignment.
+    bool same_rows = from.pitch == to.pitch && from.x_offset + r.x + r.width <= from.pitch / cpp &&
+        to.x_offset + x + r.width <= to.pitch / cpp;
+    bool stage = !(same_rows && from.address == to.address) && rectanglesOverlap(&from, &to, r, x, y, cpp);
+
+    if (stage && same_rows && src->mapping == dst->mapping) {
+        // A clipped view can start several rows into the same allocation.
+        // Express that displacement in Y so the engine still sees one base.
+        bool source_later = from.address > to.address;
+        uint32_t distance = source_later ? from.address - to.address : to.address - from.address;
+        unsigned rows = distance / from.pitch;
+        unsigned later_y = source_later ? r.y : y;
+
+        if (rows * from.pitch == distance && rows <= INT16_MAX - r.height - later_y) {
+            if (source_later) {
+                from.address = to.address;
+                r.y += rows;
+            } else {
+                to.address = from.address;
+                y += rows;
+            }
+            stage = false;
+        }
+    }
+
     size_t needed = stage ? 26 : 11;
     if (capacity < needed) {
         return 0;
     }
 
     if (stage) {
-        /* Use an independent snapshot even when different base/pitch views
-         * alias. No blit ever reads storage that the same blit can overwrite. */
+        // Different address or stride views can alias without the engine
+        // detecting it. Preserve an independent snapshot for these copies.
         const struct IntelBltSurface scratch = {
             .mapping = scratch_mapping, .pitch = (r.width * cpp + 63) & ~63U, .width = r.width, .height = r.height
         };

@@ -42,8 +42,8 @@ static bool rowsOverlap(size_t src, unsigned sp, size_t dst, unsigned dp, unsign
 }
 
 /* The model keeps preceding writes invisible to later source reads until
- * MI_FLUSH_DW. It checks full native fields and never permits overlap inside
- * an individual copy. This exercises the snapshot and ordering requirements. */
+ * MI_FLUSH_DW. Only a common GPU base with matching pitch allows directional
+ * traversal. Other overlapping views must go through the scratch surface. */
 static bool execute(const uint32_t* p, size_t count)
 {
     size_t i = 0;
@@ -99,9 +99,18 @@ static bool execute(const uint32_t* p, size_t count)
         size_t dst = indexOf(address(p+i+4)) + (d0 >> 16) * dp + (d0 & 65535) * cpp;
         CHECK(w && h && w < 40 && h < 30);
         CHECK(src + (h-1)*sp + w*cpp <= BYTES && dst + (h-1)*dp + w*cpp <= BYTES);
-        CHECK(!rowsOverlap(src, sp, dst, dp, h, w * cpp));
-        for (unsigned row = 0; row < h; ++row) {
-            memcpy(video + dst + row*dp, visible + src + row*sp, w*cpp);
+        if (rowsOverlap(src, sp, dst, dp, h, w * cpp)) {
+            CHECK(address(p+i+8) == address(p+i+4) && sp == dp);
+            CHECK(((s0 & 65535) + w) * cpp <= sp && (d1 & 65535) * cpp <= dp);
+
+            for (unsigned n = 0; n < h; ++n) {
+                unsigned row = (s0 >> 16) < (d0 >> 16) ? h - 1 - n : n;
+                memmove(video + dst + row * dp, video + src + row * sp, w * cpp);
+            }
+        } else {
+            for (unsigned row = 0; row < h; ++row) {
+                memcpy(video + dst + row * dp, visible + src + row * sp, w * cpp);
+            }
         }
         i += 10;
     }
@@ -128,6 +137,26 @@ static bool sample(unsigned cpp, unsigned direction, unsigned layout)
         /* Picasso96 can place both bitmap starts inside a GPU cache line. */
         src.offset += 3 * cpp;
         dst.offset += 5 * cpp;
+    } else if (layout == 8) {
+        dst.pitch = 132; /* Equal bases but incompatible row grids. */
+    } else if (layout == 9) {
+        dst.mapping = 3; /* Equal pitches but different GPU aliases. */
+    } else if (layout == 10) {
+        src.offset += 60;
+        dst.offset += 60;
+        src.pitch = dst.pitch = 28 * cpp;
+    } else if (layout == 11 || layout == 12) {
+        /* Two clipped views of the same bitmap, with a different first row. */
+        src.offset += 3 * cpp;
+        dst.offset += 5 * cpp;
+        if (layout == 11) {
+            src.offset += 2 * src.pitch;
+        } else {
+            dst.offset += 2 * dst.pitch;
+        }
+    } else if (layout == 13) {
+        /* Cache-line displacement that cannot be expressed as a whole row. */
+        dst.offset += 64;
     } else if (layout >= 4) {
         rect.x = 2;
         rect.width = 4;
@@ -148,7 +177,9 @@ static bool sample(unsigned cpp, unsigned direction, unsigned layout)
 
     size_t s = maps[src.mapping].physical - maps[0].physical + src.offset + rect.y*src.pitch + rect.x*cpp;
     size_t d = maps[dst.mapping].physical - maps[0].physical + dst.offset + y*dst.pitch + x*cpp;
-    bool stage = layout == 2 || rowsOverlap(s, src.pitch, d, dst.pitch, rect.height, rect.width * cpp);
+    bool shared_grid = layout == 0 || layout == 7 || layout == 11 || layout == 12;
+    bool stage = layout == 2 || layout == 8 ||
+        (!shared_grid && rowsOverlap(s, src.pitch, d, dst.pitch, rect.height, rect.width * cpp));
     for (unsigned row = 0; row < rect.height; ++row) {
         const uint8_t* input = visible + s + row*src.pitch;
         memcpy(expected + d + row*dst.pitch, input, rect.width*cpp);
@@ -170,6 +201,7 @@ static bool rejected(void)
 {
     struct IntelBltSurface s = {0, 64, 128, 27, 21};
     struct IntelBltSurface d = s;
+    d.mapping = 3; /* Force the scratch path through a second VA. */
     struct IntelBltRect r = {6, 6, 13, 9};
     _Alignas(4) uint32_t words[27];
     memset(words, 0x37, sizeof(words));
@@ -180,7 +212,7 @@ static bool rejected(void)
     CHECK(!encodeIntelBcsCopy(maps, 4, &s, &d, r, 2, 1, 3, 2, words, 26));
     struct IntelRcsMapping readonly[4];
     memcpy(readonly, maps, sizeof(readonly));
-    readonly[0].writable = false;
+    readonly[d.mapping].writable = false;
     CHECK(!encodeIntelBcsCopy(readonly, 4, &s, &d, r, 2, 1, 4, 2, words, 26));
     s.pitch = 0x8000;
     CHECK(!COPY());
@@ -211,6 +243,27 @@ static bool rejected(void)
     CHECK(intelGpuWord(words[0]) == 0x13004003 && intelGpuWord(words[1]) == 0xfffff044);
     CHECK(!words[2] && intelGpuWord(words[3]) == 0x99a37e56 && intelGpuWord(words[4]) == 0x665c81a9);
     CHECK(words[5] == 0x37373737U);
+    return true;
+}
+
+static bool nearLastRow(void)
+{
+    const struct IntelRcsMapping ranges[] = {
+        {0x100000, 0x800000, 0x400000, true},
+        {0x500000, 0xc00000, PAGE, true}
+    };
+    struct IntelBltSurface source = {0, 128, 128, 32, 32767};
+    struct IntelBltSurface dest = {0, 0, 128, 32, 32767};
+    struct IntelBltRect rect = {0, 32765, 16, 2};
+    _Alignas(4) uint32_t words[26];
+
+    // Both rectangles fit, but shifting the source down one row would
+    // put its exclusive bottom at 32768 in the hardware coordinate space.
+    CHECK(encodeIntelBcsCopy(ranges, 2, &source, &dest, rect, 0, rect.y, 4, 1, words, 26) == 26);
+
+    --rect.y;
+    CHECK(encodeIntelBcsCopy(ranges, 2, &source, &dest, rect, 0, rect.y, 4, 1, words, 26) == 11);
+    CHECK((intelGpuWord(words[6]) >> 16) == rect.y + 1);
     return true;
 }
 
@@ -262,7 +315,7 @@ int main(void)
                 }
             }
         }
-        for (unsigned layout = 0; layout < 8; ++layout) {
+        for (unsigned layout = 0; layout < 14; ++layout) {
             for (unsigned direction = 0; direction < 9; ++direction) {
                 if (!sample(cpp, direction, layout)) {
                     return 20;
@@ -270,10 +323,10 @@ int main(void)
             }
         }
     }
-    if (!rejected()) {
+    if (!rejected() || !nearLastRow()) {
         return 20;
     }
-    puts("216 guarded BCS copies: 8/16/32bpp, overlap directions, mixed pitches, physical aliases,");
+    puts("378 guarded BCS copies: 8/16/32bpp, overlap directions, mixed pitches, physical aliases,");
     puts("disjoint columns, displaced views, scratch flush visibility, invalid bounds and GGTT fences.");
     puts("48 guarded BCS solid fills: native colors, 8/16/32bpp, high addresses and displaced views.");
     return 0;

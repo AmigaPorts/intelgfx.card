@@ -13,7 +13,9 @@ static bool span(uint64_t address, uint32_t bytes, unsigned address_bits)
 
 uint32_t sizeIntelRcsTables(const struct IntelRcsMapping* mappings, unsigned count)
 {
-    uint64_t pages = 1, previous_end = 0;
+    uint64_t previous_end = 0;
+    uint32_t previous_table = UINT32_MAX;
+    uint32_t pages = 1;
     if (!mappings || !count) {
         return 0;
     }
@@ -26,11 +28,18 @@ uint32_t sizeIntelRcsTables(const struct IntelRcsMapping* mappings, unsigned cou
         }
 
         uint64_t last = m->address + m->bytes - 1;
-        for (unsigned shift = 21; shift <= 39; shift += 9) {
-            pages += (last >> shift) - (m->address >> shift) + 1;
-            if (i && (m->address >> shift) == ((previous_end - 1) >> shift)) {
-                --pages;
-            }
+        // A 47-bit VA has a 26-bit leaf-table index. Each parent covers
+        // 512 of its children. Count a shared first table only once.
+        uint32_t first = m->address >> 21;
+        uint32_t end = last >> 21;
+        uint32_t previous = previous_table;
+        previous_table = end;
+
+        for (unsigned level = 0; level < 3; ++level) {
+            pages += end - first + (first != previous);
+            first >>= 9;
+            end >>= 9;
+            previous >>= 9;
         }
         if (pages > UINT32_MAX / 4096) {
             return 0;

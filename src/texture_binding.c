@@ -49,8 +49,8 @@ bool encodeIntelTextureBindings(const struct IntelTextureBinding* textures, unsi
             return false;
         }
         const struct IntelRcsMapping* map = &mappings[t->mapping];
-        if (map->writable != t->color_image ||
-            (t->color_image && (t->levels != 1 || t->image.format != INTEL_RENDER_RGBA8)) ||
+        if (map->writable != t->aperture ||
+            (t->aperture && t->image.format != INTEL_RENDER_RGBA8) ||
             t->image.mocs_index != mocs || map->bytes < t->image.allocation_size ||
             t->image.gpu_address < map->address ||
             t->image.gpu_address - map->address > map->bytes - t->image.allocation_size ||

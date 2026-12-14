@@ -78,7 +78,8 @@ uint64_t queueIntelDraw(struct IntelDrawStreams* s, struct IntelDrawLease lease,
      * immutable data generations held by the snapshot. */
     for (unsigned i = 0; i < s->capacity; ++i) {
         const struct IntelDrawStream* stream = &s->streams[i];
-        if (b->batch == stream->mapping || b->vertices == stream->mapping) {
+        if (b->batch == stream->mapping || b->vertices == stream->mapping ||
+            (b->instruction_bytes && b->instruction_mapping == stream->mapping)) {
             return 0;
         }
         for (unsigned j = 0; j < b->texture_count; ++j) {
@@ -100,7 +101,7 @@ uint64_t queueIntelDraw(struct IntelDrawStreams* s, struct IntelDrawLease lease,
             owns_heap = h->upload.cpu == b->upload.cpu && h->upload.ggtt == b->upload.ggtt &&
                 h->upload.physical == b->upload.physical && h->upload.bytes == b->upload.bytes;
         }
-        if (b->vertices == h->mapping) {
+        if (b->vertices == h->mapping || (b->instruction_bytes && b->instruction_mapping == h->mapping)) {
             return 0;
         }
         for (unsigned j = 0; j < b->texture_count; ++j) {
@@ -122,20 +123,23 @@ uint64_t queueIntelDraw(struct IntelDrawStreams* s, struct IntelDrawLease lease,
         stream = streamAt(s, s->used);
     }
 
-    size_t words = encodeIntelOffscreenDraw(s->queue, b, target, draw, program, limits, flip_y);
+    unsigned offset = stream->words ? stream->words - 1 : 0;
+    unsigned room = stream->upload.bytes / 4 - offset;
+    size_t capacity = room >= INTEL_DRAW_STREAM_TRAILER_WORDS ? room - INTEL_DRAW_STREAM_TRAILER_WORDS : 0;
+
+    // The encoder builds commands in RAM. Send them to the final stream so
+    // the CPU never needs to read a draw's command words back over PCIe.
+    size_t words = encodeIntelOffscreenDrawTo(s->queue, b, target, draw, program, limits, flip_y,
+        stream->upload.cpu + offset, capacity);
     if (!words) {
         return 0;
     }
-    unsigned offset = stream->words ? stream->words - 1 : 0;
-    if (words > stream->upload.bytes / 4 - offset) {
+    if (words > capacity) {
         /* Let the existing group progress, caller still owns this draw. */
         stream->sealed = stream->count != 0;
         return 0;
     }
 
-    for (size_t i = 0; i < words; ++i) {
-        stream->upload.cpu[offset + i] = b->upload.cpu[i];
-    }
     if (new_stream) {
         ++s->used;
         stream->ticket = ++s->issued;
@@ -252,7 +256,45 @@ bool serviceIntelDraws(struct IntelDrawStreams* s)
     if (s->used) {
         struct IntelDrawStream* stream = streamAt(s, 0);
         if (stream->sealed) {
-            s->running = submitIntelRcsQueue(s->queue, s->regs, stream->mapping, &stream->upload, 0, stream->words * 4);
+            /* Drain the three write caches separately before the ring fence.
+             * Each preceding PIPE_CONTROL has CS Stall, one write-cache
+             * flush, and no depth stall, post-sync operation or address. */
+            static const uint32_t flushes[] = {
+                0x00100020, /* DC */
+                0x00100001, /* depth */
+                0x00101000  /* render target */
+            };
+            const unsigned trailer = INTEL_DRAW_STREAM_TRAILER_WORDS;
+            unsigned capacity = stream->upload.bytes / 4;
+
+            if (!stream->words || capacity <= trailer || stream->words > capacity - trailer) {
+                return false;
+            }
+
+            volatile uint32_t* last = stream->upload.cpu + stream->words - 1;
+            if (last[0] != intelGpuWord(0x05000000)) {
+                return false;
+            }
+
+            for (unsigned i = 0; i < 3; ++i) {
+                volatile uint32_t* packet = last + i * 6;
+                packet[0] = intelGpuWord(0x7a000004);
+                packet[1] = intelGpuWord(flushes[i]);
+
+                for (unsigned j = 2; j < 6; ++j) {
+                    packet[j] = 0;
+                }
+            }
+
+            last[trailer] = intelGpuWord(0x05000000);
+            s->running = submitIntelRcsQueue(s->queue, s->regs, stream->mapping, &stream->upload, 0,
+                (stream->words + trailer) * 4);
+
+            if (s->running) {
+                stream->words += trailer;
+            } else {
+                last[0] = intelGpuWord(0x05000000);
+            }
             return s->running;
         }
     }

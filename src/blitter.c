@@ -42,7 +42,7 @@ static bool surface(struct BoardInfo* board, const struct RenderInfo* ri, unsign
     return true;
 }
 
-static enum IntelBltCopyResult completeBlit(struct IntelBlitter* blitter, bool submitted)
+static enum IntelBltCopyResult completeBlit(struct IntelBlitter* blitter, bool submitted, ULONG delay)
 {
     struct ExecBase* SysBase = blitter->hardware->exec;
     enum IntelBltCopyResult result = INTEL_BLT_COPY_REJECTED;
@@ -58,12 +58,15 @@ static enum IntelBltCopyResult completeBlit(struct IntelBlitter* blitter, bool s
         ULONG last_progress = intelFenceTime(card);
         ULONG head = blitter->regs.read(blitter->regs.owner, 0x22034);
         bool try_wait = true;
+
         for (;;) {
             if (pollIntelBcsQueue(&blitter->queue, &blitter->regs, 32)) {
                 result = INTEL_BLT_COPY_RETIRED;
                 break;
             }
+
             ULONG now = intelFenceTime(card);
+
             ULONG next = blitter->regs.read(blitter->regs.owner, 0x22034);
             if (head != next) {
                 last_progress = now;
@@ -73,10 +76,16 @@ static enum IntelBltCopyResult completeBlit(struct IntelBlitter* blitter, bool s
                 if (try_wait) {
                     beginIntelFenceWait(card, &wait);
                     try_wait = false;
+                    continue;
                 }
+
                 if (wait.port) {
-                    armIntelFenceWait(card, &wait, 1000);
+                    armIntelFenceWait(card, &wait, delay);
                     WaitIO(&wait.timer.tr_node);
+
+                    if (delay < 1000) {
+                        delay *= 2;
+                    }
                 }
                 continue;
             }
@@ -111,7 +120,8 @@ enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct R
     ObtainSemaphore(&board->BoardLock);
     bool submitted = submitIntelBcsCopy(&blitter->engine, COMMAND, &blitter->batch, &from, &to,
         rect, dx, dy, cpp, SCRATCH);
-    enum IntelBltCopyResult result = completeBlit(blitter, submitted);
+    // Copies can need two transfers and a cache flush for overlapping views.
+    enum IntelBltCopyResult result = completeBlit(blitter, submitted, 1000);
     ReleaseSemaphore(&board->BoardLock);
     return result;
 }
@@ -143,7 +153,8 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
 
         ObtainSemaphore(&board->BoardLock);
         bool submitted = submitIntelBcsFill(&blitter->engine, COMMAND, &blitter->batch, &to, rect, cpp, color);
-        result = completeBlit(blitter, submitted);
+        // A solid fill has no source or staging pass. Check it sooner.
+        result = completeBlit(blitter, submitted, 125);
         ReleaseSemaphore(&board->BoardLock);
     }
 

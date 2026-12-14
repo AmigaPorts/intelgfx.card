@@ -18,15 +18,19 @@ struct IntelUrbLimits {
 };
 
 /* Build paired shader uploads and render commands. The caller owns disjoint
- * CPU buffers and the matching GPU instruction allocation. On any failure
- * both outputs remain untouched. Heap offset is relative to instruction base.
+ * CPU buffers and the matching word-aligned GPU instruction allocation.
+ * On failure both outputs remain untouched. Heap offset is relative to instruction base.
  * No global state-base, L3/MOCS or display programming is performed. */
 bool buildIntelColorPipeline(const struct IntelLinkedColor* program, const struct IntelUrbLimits* limits,
-    uint64_t heap_offset, volatile uint8_t* instructions, size_t instruction_capacity,
+    uint64_t heap_offset, volatile uint32_t* instructions, size_t instruction_capacity,
     uint32_t* words, size_t word_capacity, size_t* instruction_bytes, size_t* word_count);
+
+size_t sizeIntelProgramInstructions(const struct IntelLinkedColor* program);
+bool uploadIntelProgramInstructions(const struct IntelLinkedColor* program, volatile uint32_t* instructions,
+    size_t capacity);
 
 struct IntelRasterOptions;
 bool buildIntelRasterPipeline(const struct IntelLinkedColor* program, const struct IntelUrbLimits* limits,
-    uint64_t heap_offset, volatile uint8_t* instructions, size_t instruction_capacity,
+    uint64_t heap_offset, volatile uint32_t* instructions, size_t instruction_capacity,
     uint32_t* words, size_t word_capacity, size_t* instruction_bytes, size_t* word_count,
-    const struct IntelRasterOptions* raster, unsigned vertex_elements);
+    const struct IntelRasterOptions* raster, unsigned vertex_elements, bool upload_instructions);

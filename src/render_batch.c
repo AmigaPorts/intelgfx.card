@@ -96,7 +96,8 @@ static void heapBase(uint32_t* words, uint64_t va, unsigned mocs)
     words[1] = intelGpuWord(va >> 32);
 }
 
-static uint32_t* selectHeaps(uint32_t* w, const struct IntelRcsMapping* batch, unsigned instruction_bytes, unsigned mocs, uint64_t scratch)
+static uint32_t* selectHeaps(uint32_t* w, const struct IntelRcsMapping* batch, uint64_t instruction_base,
+    unsigned instruction_bytes, unsigned mocs, uint64_t scratch)
 {
     /* Kaby Lake PRM vol. 2a, PIPELINE_SELECT and STATE_BASE_ADDRESS.
      * Complete writes first, then invalidate read caches before selecting 3D. */
@@ -111,7 +112,7 @@ static uint32_t* selectHeaps(uint32_t* w, const struct IntelRcsMapping* batch, u
     heapBase(w + 4, batch->address + SURFACE, mocs);
     heapBase(w + 6, batch->address + DYNAMIC, mocs);
     heapBase(w + 8, 0, mocs);
-    heapBase(w + 10, batch->address + INSTRUCTIONS, mocs);
+    heapBase(w + 10, instruction_base, mocs);
     w[12] = intelGpuWord(1);
     w[13] = intelGpuWord(PAGE | 1);
     w[14] = intelGpuWord(1);
@@ -139,12 +140,13 @@ static uint32_t* nullDepth(uint32_t* w, unsigned mocs)
     return w + 21;
 }
 
-size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
+size_t encodeIntelOffscreenDrawTo(const struct IntelRcsQueue* queue,
     const struct IntelOffscreenBatch* b, const struct IntelRenderSurface* target, const struct IntelVertexDraw* draw,
-    const struct IntelLinkedColor* program, const struct IntelUrbLimits* limits, bool flip_y)
+    const struct IntelLinkedColor* program, const struct IntelUrbLimits* limits, bool flip_y,
+    volatile uint32_t* commands, size_t capacity)
 {
     if (!queue || queue->blitter || queue->initial_state != INTEL_CONTEXT_SAVED || !queue->pinned || !queue->enabled || !queue->storage.cpu || !queue->mappings ||
-        !b || !draw || !target || !limits || !program ||
+        !b || !draw || !target || !limits || !program || !commands ||
         (program->reflected && draw->element_count != program->vertex_element_count) ||
         b->batch >= queue->mapping_count || b->vertices >= queue->mapping_count || b->target >= queue->mapping_count ||
         b->texture_count != program->texture_count || b->texture_count > 16 ||
@@ -178,8 +180,32 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
     }
 
     struct ConstantState constants;
-    if (!prepareConstants(&constants, batch, b->constants, program, limits->mocs_index)) {
+    /* Uniforms are immutable in the owned heap until stream retirement.
+     * The draw keeps its cache invalidation before reading a reused slot. */
+    unsigned constant_mocs = queue->constant_mocs ? queue->constant_mocs : limits->mocs_index;
+    if (!prepareConstants(&constants, batch, b->constants, program, constant_mocs)) {
         return 0;
+    }
+
+    uint64_t instruction_base = batch->address + INSTRUCTIONS;
+    uint32_t instruction_pages = constants.instruction_bytes;
+    size_t instruction_capacity = constants.instruction_bytes;
+    if (b->instruction_bytes) {
+        if (b->instruction_mapping >= queue->mapping_count ||
+            b->instruction_mapping == b->batch || b->instruction_mapping == b->vertices ||
+            b->instruction_mapping == queue->state_mapping ||
+            (b->instruction_offset & 63) || (b->instruction_bytes & 63)) {
+            return 0;
+        }
+
+        const struct IntelRcsMapping* code = &queue->mappings[b->instruction_mapping];
+        if (code->writable || !contains(code, code->address + b->instruction_offset, b->instruction_bytes)) {
+            return 0;
+        }
+
+        instruction_base = code->address;
+        instruction_pages = code->bytes;
+        instruction_capacity = b->instruction_bytes;
     }
 
     /* Color stays at SURFACE + 0. Sampled views and the PS binding table
@@ -197,7 +223,7 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
 
             const struct IntelTextureBinding* binding = &b->textures[i];
             const struct IntelRcsMapping* source = &queue->mappings[map];
-            if (binding->color_image) {
+            if (binding->aperture) {
                 if (!contains(source, binding->image.gpu_address, binding->image.allocation_size)) {
                     return 0;
                 }
@@ -232,13 +258,12 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
      * depth, 183 vertex, and one terminator. Validate vertices before any
      * write to the card allocation, including the shader upload. */
     const bool separate = draw->separate_clear_passes;
-    enum { SECOND_PASS_WORDS = 6 + 21 + 4 + 2 + 2 + 7 };
     if (separate && (!draw->raster || !draw->depth_attachment || b->texture_count ||
             draw->index_count || draw->primitive != INTEL_DRAW_TRIANGLES || draw->count != 3)) {
         return 0;
     }
-    uint32_t words[432 + SECOND_PASS_WORDS] = {0};
-    uint32_t* w = selectHeaps(words, batch, constants.instruction_bytes, limits->mocs_index, sync->address);
+    uint32_t words[INTEL_DRAW_MAX_WORDS] = {0};
+    uint32_t* w = selectHeaps(words, batch, instruction_base, instruction_pages, limits->mocs_index, sync->address);
     uint32_t* shader = w;
     const size_t stages = INTEL_COLOR_PIPELINE_WORDS;
     w += stages;
@@ -304,7 +329,7 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
         state.dynamic[5] = intelGpuWord(bias.u);
     }
     size_t available = sizeof(words) / sizeof(*words) - (w - words) - 1;
-    size_t vertices_used = encodeIntelVertexDraw(draw, w, available - (separate ? SECOND_PASS_WORDS : 0));
+    size_t vertices_used = encodeIntelVertexDraw(draw, w, available - (separate ? INTEL_DRAW_SECOND_PASS_WORDS : 0));
     if (!vertices_used) {
         return 0;
     }
@@ -344,9 +369,16 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
     }
     *w++ = intelGpuWord(0x05000000);
 
+    size_t count = w - words;
+    if (count > capacity) {
+        return count;
+    }
+
     size_t instruction_bytes, stage_words;
-    if (!buildIntelRasterPipeline(program, limits, 0, (volatile uint8_t*)b->upload.cpu + INSTRUCTIONS,
-            constants.instruction_bytes, shader, stages, &instruction_bytes, &stage_words, first, draw->element_count)) {
+    uint32_t instruction_offset = b->instruction_bytes ? b->instruction_offset : 0;
+    if (!buildIntelRasterPipeline(program, limits, instruction_offset, b->upload.cpu + INSTRUCTIONS / sizeof(uint32_t),
+            instruction_capacity, shader, stages, &instruction_bytes, &stage_words, first, draw->element_count,
+            !b->instruction_bytes)) {
         return 0;
     }
 
@@ -377,10 +409,22 @@ size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
     for (unsigned i = 0; i < 4; ++i) {
         cc[2 + i] = draw->raster ? intelGpuWord(draw->raster->blend.constant[i]) : 0;
     }
-    for (unsigned i = 0; i < (unsigned)(w - words); ++i) {
-        b->upload.cpu[i] = words[i];
+    for (size_t i = 0; i < count; ++i) {
+        commands[i] = words[i];
     }
-    return w - words;
+    return count;
+}
+
+size_t encodeIntelOffscreenDraw(const struct IntelRcsQueue* queue,
+    const struct IntelOffscreenBatch* b, const struct IntelRenderSurface* target, const struct IntelVertexDraw* draw,
+    const struct IntelLinkedColor* program, const struct IntelUrbLimits* limits, bool flip_y)
+{
+    if (!b) {
+        return 0;
+    }
+
+    return encodeIntelOffscreenDrawTo(queue, b, target, draw, program, limits, flip_y, b->upload.cpu,
+        PAGE / sizeof(uint32_t));
 }
 
 bool submitIntelOffscreenDraw(struct IntelRcsQueue* queue, const struct IntelRcsRegisters* regs,

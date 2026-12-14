@@ -47,7 +47,7 @@ struct IntelRcsQueue {
     uint32_t id, tail, sequence, csb_start;
     enum IntelContextState initial_state;
     unsigned state_mapping;
-    uint8_t uncached_mocs;
+    uint8_t uncached_mocs, constant_mocs;
     bool pending, pinned, enabled, blitter;
 };
 
@@ -96,6 +96,8 @@ struct IntelRcsEngine {
     const struct IntelRcsRegisters* regs;
     struct IntelRcsQueue* queue;
     struct IntelRenderWake render;
+    uint32_t rps_before, rps_command;
+    bool rps_changed;
     bool gt_wake, media_wake, reset_requested, reset_issued, changed;
 };
 

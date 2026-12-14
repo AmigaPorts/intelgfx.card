@@ -105,6 +105,8 @@ void verifyIntelBcsFixture(struct IntelRcsQueue* queue, struct IntelRcsEngine* e
         {{SOURCE, 64, 128, WIDTH, HEIGHT}, {DESTINATION, 128, 120, WIDTH, HEIGHT},
             {3, 4, COPY_WIDTH, COPY_HEIGHT}, 5, 6, false},
         {{DESTINATION, 128, 120, WIDTH, HEIGHT}, {DESTINATION, 128, 120, WIDTH, HEIGHT},
+            {3, 4, COPY_WIDTH, COPY_HEIGHT}, 5, 6, false},
+        {{DESTINATION, 128, 120, WIDTH, HEIGHT}, {DESTINATION, 128, 124, WIDTH, HEIGHT},
             {3, 4, COPY_WIDTH, COPY_HEIGHT}, 5, 6, true},
         {{DESTINATION, 64, 128, WIDTH, HEIGHT}, {DESTINATION, 128, 128, WIDTH, HEIGHT},
             {0, 4, 4, COPY_HEIGHT}, 22, 6, false},

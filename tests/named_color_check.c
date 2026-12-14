@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "render_drawable.h"
+#include "mip_layout.h"
 #include "render_resources.h"
 #include "render_fill.h"
 #include "render_memory.h"
@@ -28,14 +29,14 @@ static int verify(void)
     struct IntelP96Aperture aperture;
     CHECK(initIntelP96Aperture(&aperture,0x100000,0x400000,16384,0x900000,8192,4096));
     struct IntelRenderSurface named;
-    CHECK(bindIntelP96ColorImage(&aperture,0x100040,1088,27,5,2,&named)==0);
+    CHECK(bindIntelP96Image(&aperture,0x100040,1088,27,5,1,2,&named)==0);
     CHECK(named.pitch==128 && named.allocation_size==1088 && named.gpu_address==0x900040);
     struct IntelRenderSurface other;
-    CHECK(bindIntelP96ColorImage(&aperture,0x101000,1088,27,5,2,&other)==0);
-    CHECK(bindIntelP96ColorImage(&aperture,0x100040,1087,27,5,2,&other)==-1);
-    CHECK(bindIntelP96ColorImage(&aperture,0x100041,1088,27,5,2,&other)==-1);
+    CHECK(bindIntelP96Image(&aperture,0x101000,1088,27,5,1,2,&other)==0);
+    CHECK(bindIntelP96Image(&aperture,0x100040,1087,27,5,1,2,&other)==-1);
+    CHECK(bindIntelP96Image(&aperture,0x100041,1088,27,5,1,2,&other)==-1);
     /* Pixel rows fit, but the texture overfetch would reach the reserved engine pages. */
-    CHECK(bindIntelP96ColorImage(&aperture,0x101c00,1088,27,5,2,&other)==-1);
+    CHECK(bindIntelP96Image(&aperture,0x101c00,1088,27,5,1,2,&other)==-1);
     CHECK(other.gpu_address==0x901000);
 
     struct IntelRcsMapping maps[] = {
@@ -67,7 +68,7 @@ static int verify(void)
     draw.elements=texcoords;
     draw.size=72;
     draw.stride=24;
-    struct IntelTextureBinding input={.image=named,.mapping=2,.levels=1,.color_image=true,
+    struct IntelTextureBinding input={.image=named,.mapping=2,.levels=1,.aperture=true,
         .sampler={.u=INTEL_TEXTURE_REPEAT,.v=INTEL_TEXTURE_REPEAT}};
     b.textures=&input; b.texture_count=1;
 #define SAMPLE() encodeIntelOffscreenDraw(&queue,&b,&other,&draw,&program,&limits,false)
@@ -93,9 +94,9 @@ static int verify(void)
     CHECK(!SAMPLE());
     input.image=named;
     input.mapping=2;
-    input.color_image=false;
+    input.aperture=false;
     CHECK(!SAMPLE());
-    input.color_image=true;
+    input.aperture=true;
     input.levels=2;
     CHECK(!SAMPLE());
     input.levels=1;
@@ -103,6 +104,28 @@ static int verify(void)
     CHECK(!SAMPLE());
     for (unsigned i=0;i<4096;++i) if(word(i)!=0xdadadada) return 20;
     CHECK(word(1024)==0xdadadada);
+
+    struct IntelP96Aperture large_aperture;
+    struct IntelMipLayout large_layout;
+    const unsigned mip_levels = 11;
+    CHECK(intelMipLayout(1024, 1024, mip_levels, &large_layout));
+    CHECK(large_layout.bytes > 4U * 1024 * 1024);
+    CHECK(initIntelP96Aperture(&large_aperture, 0x30000000, 0x40000000, 16U * 1024 * 1024,
+        0x2000000, 7U * 1024 * 1024, 1U * 1024 * 1024));
+
+    /* Full chain fits after the reserved region, whereas only L0 fits before it. */
+    CHECK(bindIntelP96Image(&large_aperture, 0x30800000, large_layout.bytes, 1024, 1024,
+        mip_levels, 2, &input.image) == 1);
+    CHECK(input.image.allocation_size == large_layout.bytes);
+    CHECK(bindIntelP96Image(&large_aperture, 0x30100000, large_layout.bytes, 1024, 1024,
+        mip_levels, 2, &input.image) == -1);
+
+    maps[5] = large_aperture.pixels[1];
+    input.mapping = 5;
+    input.levels = mip_levels;
+    CHECK(SAMPLE() > 0);
+    CHECK(word(1056 + 8) == input.image.gpu_address);
+    CHECK((word(1056 + 5) & 0x0f) == mip_levels - 1);
 
     struct IntelResourceGeneration program_gen={INTEL_RESOURCE_PROGRAM,1,destroy};
     struct IntelResourceGeneration vertices={INTEL_RESOURCE_VERTICES,1,destroy};

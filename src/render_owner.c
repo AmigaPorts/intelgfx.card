@@ -87,7 +87,8 @@ bool closeIntelRenderOwner(struct IntelRenderOwner* o, unsigned polls)
 }
 
 bool openIntelRenderOwner(struct IntelRenderOwner* o, struct IntelGraphics* hw,
-    const struct IntelScanout* fb, struct BoardInfo* board, const struct IntelUploadBudget* budget, unsigned polls)
+    const struct IntelScanout* fb, struct BoardInfo* board, const struct IntelUploadBudget* budget,
+    const struct IntelRcsRegion* vertices, unsigned polls)
 {
     if (!o || o->board || !hw || !hw->frequency || !hw->pci || !hw->device || !hw->exec || !fb || !board || !budget || !polls ||
         !board->AllocCardMem || !board->FreeCardMem || !fb->memory ||
@@ -106,7 +107,7 @@ bool openIntelRenderOwner(struct IntelRenderOwner* o, struct IntelGraphics* hw,
     if (fb->memory_size < 4096) {
         return false;
     }
-    uint32_t needed = sizeIntelRenderWorkspace(budget, fb->memory_size);
+    uint32_t needed = sizeIntelRenderWorkspace(budget, fb->memory_size, vertices != NULL);
     if (!needed || needed > fb->memory_size - 4095) {
         return false;
     }
@@ -122,7 +123,7 @@ bool openIntelRenderOwner(struct IntelRenderOwner* o, struct IntelGraphics* hw,
     struct IntelRcsRegion region;
     struct IntelRenderWorkspace* w = &o->workspace;
     if (locateIntelRcsRegion(hw, fb, o->allocation, needed + 4095, &region) &&
-        arrangeIntelRenderWorkspace(w, budget, &region, (uintptr_t)fb->memory, fb->gpu_base,
+        arrangeIntelRenderWorkspace(w, budget, &region, vertices, (uintptr_t)fb->memory, fb->gpu_base,
             (uint64_t)fb->stolen + fb->gpu_base, fb->memory_size) &&
         initIntelRcsQueue(&o->queue, &w->control, &w->tables, w->maps, w->map_count, 1, 0) &&
         openIntelRcsEngine(&o->engine, &o->queue, &o->regs, polls) &&
@@ -131,20 +132,21 @@ bool openIntelRenderOwner(struct IntelRenderOwner* o, struct IntelGraphics* hw,
             INTEL_RENDER_INITIAL, &w->storage[INTEL_RENDER_INITIAL], polls)) {
         /* KBL GT2, qualified against the active L3 configuration above. */
         o->limits = (struct IntelUrbLimits){32768, 128 * 1024, 64, 1856, 336, 64, o->queue.uncached_mocs};
-        static const unsigned maps[] = {INTEL_RENDER_COMMANDS, INTEL_RENDER_HEAP1,
-            INTEL_RENDER_HEAP2, INTEL_RENDER_HEAP3};
-        for (unsigned i = 0; i < 4; ++i) {
-            o->heaps[i] = (struct IntelDrawHeap){maps[i], w->storage[maps[i]]};
+        for (unsigned i = 0; i < INTEL_RENDER_DRAW_HEAPS; ++i) {
+            unsigned map = INTEL_RENDER_FIRST_HEAP + i;
+            o->heaps[i] = (struct IntelDrawHeap){map, w->storage[map]};
         }
-        for (unsigned i = 0; i < 2; ++i) {
-            unsigned map = INTEL_RENDER_STREAM0 + i;
+
+        for (unsigned i = 0; i < INTEL_RENDER_STREAMS; ++i) {
+            unsigned map = INTEL_RENDER_FIRST_STREAM + i;
             o->frames[i] = (struct IntelDrawStream){.upload = w->storage[map], .mapping = map,
-                .records = o->records[i], .capacity = 2};
+                .records = o->records[i], .capacity = INTEL_RENDER_DRAWS_PER_STREAM};
         }
 
         struct ExecBase* SysBase = hw->exec;
         InitSemaphore(&o->lock);
-        o->ready = initIntelDrawStreams(&o->streams, &o->queue, &o->regs, o->frames, 2, o->heaps, 4) &&
+        o->ready = initIntelDrawStreams(&o->streams, &o->queue, &o->regs, o->frames, INTEL_RENDER_STREAMS,
+            o->heaps, INTEL_RENDER_DRAW_HEAPS) &&
             startIntelRenderService(&o->service, SysBase, o, advanceRenderer);
         if (o->ready) {
             return true;
@@ -201,19 +203,19 @@ static uint64_t recordDraw(struct IntelRenderOwner* o, struct IntelP96Target* ta
     for (unsigned i = 0; i < count; ++i) {
         const struct IntelP96Sampler* sampler = &samplers[i];
         struct IntelP96Texture* texture = sampler->texture;
-        bool color_image = texture && texture->generation.kind == INTEL_RESOURCE_COLOR_IMAGE;
-        if (!texture || (color_image ? texture->mapping < INTEL_RENDER_PIXELS || texture->mapping >= w->map_count
-                                    : texture->mapping != INTEL_RENDER_TEXELS)) {
+        if (!texture || (texture->mapping != INTEL_RENDER_TEXELS &&
+                (texture->mapping < INTEL_RENDER_PIXELS || texture->mapping >= w->map_count))) {
             return 0;
         }
         resources.textures[i] = &texture->generation;
-        bindings[i] = (struct IntelTextureBinding){texture->image, sampler->sampler, texture->mapping, texture->levels, color_image};
+        bindings[i] = (struct IntelTextureBinding){texture->image, sampler->sampler, texture->mapping,
+            texture->levels, texture->mapping >= INTEL_RENDER_PIXELS};
     }
 
     struct IntelVertexDraw draw = *attributes;
     draw.address = vertices->address;
     draw.size = vertices->bytes;
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < INTEL_RENDER_DRAW_HEAPS; ++i) {
         if (o->held[i].count) {
             continue;
         }
@@ -223,7 +225,9 @@ static uint64_t recordDraw(struct IntelRenderOwner* o, struct IntelP96Target* ta
         const struct IntelOffscreenBatch buffers = {
             .batch = o->heaps[i].mapping, .upload = o->heaps[i].upload, .vertices = INTEL_RENDER_VERTICES,
             .target = INTEL_RENDER_PIXELS + index, .sync = INTEL_RENDER_SYNC,
-            .textures = bindings, .texture_count = count, .constants = constants
+            .textures = bindings, .texture_count = count, .constants = constants,
+            .instruction_mapping = INTEL_RENDER_PROGRAMS, .instruction_offset = program->instruction_offset,
+            .instruction_bytes = program->instruction_bytes
         };
         struct IntelDrawLease lease = {&o->held[i], releaseIntelDrawResources};
         uint64_t ticket = queueIntelDraw(&o->streams, lease, &buffers, &color, &draw,

@@ -1,11 +1,17 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "src/rtg3d_trial.c"
+#include "src/intel_draw.h"
 #include <stdio.h>
 #include <string.h>
 struct Intel3DContext* adapterContext(struct ExecBase*);
 unsigned long adapterMetric(unsigned n);
 unsigned fixtureWord(unsigned heap,unsigned offset);
 void retireRecorded(void);
+int checkCardTexture(void);
+int checkTexturePressure(void);
+int checkDirectVertices(void);
+int checkVertexDma(void);
+int checkResidentKernels(void);
 const char rom_end = 0;
 static unsigned waits;
 static BOOL failFinish(struct Intel3DContext* native)
@@ -224,6 +230,47 @@ static int checkTarget(const struct RTG3DBinding* binding)
         fixtureWord(2,8192+4)>>31) return 20;
     printf("Named shaded destination %08lx reads %08lx with scissor %08lx %08lx.\n",
         (ULONG)fixtureWord(2,4096+32),namedAddress,(ULONG)fixtureWord(2,8192+96),(ULONG)fixtureWord(2,8192+100));
+
+    if (!(caps.features & RTG3D_CAP_DEPTH_BIAS)) {
+        return 20;
+    }
+
+    upper.flags |= RTG3D_RASTER_DEPTH_BIAS;
+    fence = 0;
+    if (ops->submit(context, &draw, 1, &fence) != RTG3D_INVALID || fence) {
+        return 20;
+    }
+
+    struct RTG3DDepthBiasRaster bias = {.raster = upper, .factor = 1.5f, .units = __builtin_nanf("")};
+    bias.raster.size = sizeof(bias);
+    draw.data.draw.raster = &bias.raster;
+    if (ops->submit(context, &draw, 1, &fence) != RTG3D_INVALID || fence) {
+        return 20;
+    }
+
+    bias.units = -1.0f;
+    if (ops->submit(context, &draw, 1, &fence) != RTG3D_OK || !fence) {
+        return 20;
+    }
+
+    retireRecorded();
+    unsigned long first_ticket = adapterMetric(3);
+
+    for (unsigned i = 0; i < INTEL_RENDER_DRAW_HEAPS; ++i) {
+        fence = 0;
+        if (ops->submit(context, &draw, 1, &fence) != RTG3D_OK || !fence) {
+            return 20;
+        }
+    }
+
+    fence = 0;
+    if (adapterMetric(3) - first_ticket != INTEL_RENDER_STREAMS ||
+        ops->submit(context, &draw, 1, &fence) != RTG3D_BUSY || fence) {
+        return 20;
+    }
+    printf("%u draws held in %u command streams before backpressure.\n",
+        INTEL_RENDER_DRAW_HEAPS, INTEL_RENDER_STREAMS);
+
     ops->destroyResource(context,image);
     ops->destroyResource(context,second);
     ops->destroyResource(context,buffer);
@@ -272,14 +319,96 @@ static int checkTinyTarget(const struct RTG3DBinding* binding)
     return rc == RTG3D_OK && fence && !min && max == 0x10002 ? 0 : 20;
 }
 
+static int checkUniformLocations(void)
+{
+    // Attribute and uniform locations have separate namespaces. Location 6
+    // is in two reflected ranges and must use the first matching record.
+    const ULONG symbols[][7] = {
+        {INTEL_PROGRAM_ATTRIBUTE, 0, 0x1406, 1, 0, 0, UINT32_MAX},
+        {INTEL_PROGRAM_UNIFORM, 0, 0x1406, 3, 4, 0, UINT32_MAX},
+        {INTEL_PROGRAM_UNIFORM, 0, 0x1406, 2, 0, UINT32_MAX, 0},
+        {INTEL_PROGRAM_UNIFORM, 0, 0x1406, 2, 6, UINT32_MAX, 32},
+    };
+    UBYTE records[4][INTEL_PROGRAM_SYMBOL_BYTES];
+    for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned j = 0; j < 7; ++j) {
+            intelProgramWrite32(&records[i][4 * j], symbols[i][j]);
+        }
+    }
+
+    const struct IntelProgramReflection reflection = {.records = records[0], .names = "v", .count = 4};
+    const struct IntelLinkedColor layout = {.uniform_words = {12, 16}};
+    const ULONG values[] = {101, 102, 103, 104, 105, 106};
+    const LONG locations[] = {0, 4, 6, 7, 5, 0};
+    struct RTG3DUniform uniforms[6];
+
+    for (unsigned i = 0; i < 6; ++i) {
+        uniforms[i] = (struct RTG3DUniform){.location = locations[i], .elements = 1,
+            .byteCount = sizeof(values[i]), .values = &values[i]};
+    }
+    const struct RTG3DBindings bindings = {.uniforms = uniforms, .uniformCount = 6};
+    ULONG vs[12], ps[16];
+    ULONG* stage[] = {vs, ps};
+    const ULONG expected_vs[12] = {[0] = 102, [4] = 105, [8] = 103};
+    const ULONG expected_ps[16] = {[0] = 106, [12] = 104};
+
+    if (packIntelDrawUniforms(&reflection, &layout, &bindings, stage) != RTG3D_OK ||
+        memcmp(vs, expected_vs, sizeof(vs)) || memcmp(ps, expected_ps, sizeof(ps))) {
+        return 20;
+    }
+
+    uniforms[5].location = 3;
+    return packIntelDrawUniforms(&reflection, &layout, &bindings, stage) == RTG3D_INVALID ? 0 : 20;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "UNIFORMLOCATIONS")) {
+        return checkUniformLocations();
+    }
     struct ExecBase* SysBase=*(struct ExecBase**)4;
     struct TrialContext trial={0};
     trial.native=adapterContext(SysBase);
     if (!trial.native) return 20;
+    if (argc == 2 && !strcmp(argv[1], "CARDTEXTURE")) {
+        int result = checkCardTexture();
+        if (!result) {
+            puts("Board-owned mip upload and deferred release passed.");
+        }
+        return result;
+    }
+    if (argc == 2 && !strcmp(argv[1], "TEXTUREPRESSURE")) {
+        int result = checkTexturePressure();
+        if (!result) {
+            puts("Live images keep their contents when the texel arena fills.");
+        }
+        return result;
+    }
+    if (argc == 2 && !strcmp(argv[1], "DIRECTVERTICES")) {
+        int result = checkDirectVertices();
+        if (!result) {
+            puts("Direct vertices preserve normalized values, base vertex, and GPU index order.");
+        }
+        return result;
+    }
+    if (argc == 2 && !strcmp(argv[1], "VERTEXDMA")) {
+        int result = checkVertexDma();
+        if (!result) {
+            puts("DMA vertex pages and resident shaders preserve exact indexed data through retirement.");
+        }
+        return result;
+    }
+
+    if (argc == 2 && !strcmp(argv[1], "RESIDENTKERNELS")) {
+        int result = checkResidentKernels();
+        if (!result) {
+            puts("Draws use resident kernel offsets and leave the staging page untouched.");
+        }
+        return result;
+    }
     trial.width=trial.height=16;
     trial.shader=(struct RTGShaderContext){.exec=SysBase,.native=trial.native,.api=&intel3DInterface,.width=WIDTH,.height=HEIGHT};
     const struct RTG3DBinding bind={.operations=&ops.base,.context=&trial};
-    return argc == 2 && !strcmp(argv[1], "TINY") ? checkTinyTarget(&bind) : checkTarget(&bind);
+    int result = argc == 2 && !strcmp(argv[1], "TINY") ? checkTinyTarget(&bind) : checkTarget(&bind);
+    return result;
 }

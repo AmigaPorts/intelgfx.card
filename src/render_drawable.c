@@ -90,11 +90,11 @@ int bindIntelP96Drawable(const struct IntelP96Aperture* a, uintptr_t memory, uin
     return -1;
 }
 
-int bindIntelP96ColorImage(const struct IntelP96Aperture* aperture, uintptr_t memory, uint32_t bytes,
-    unsigned width, unsigned height, unsigned mocs, struct IntelRenderSurface* image)
+int bindIntelP96Image(const struct IntelP96Aperture* aperture, uintptr_t memory, uint32_t bytes,
+    unsigned width, unsigned height, unsigned levels, unsigned mocs, struct IntelRenderSurface* image)
 {
     struct IntelMipLayout layout;
-    if (!image || (memory & 63) || !intelMipLayout(width, height, 1, &layout) || bytes < layout.bytes) {
+    if (!image || (memory & 63) || !intelMipLayout(width, height, levels, &layout) || bytes < layout.bytes) {
         return -1;
     }
 

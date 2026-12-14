@@ -83,8 +83,16 @@ static VOID closeTrial(APTR context)
             VFPrintf(file, "Draw statuses OK unsupported invalid busy noMemory lost noProvider: %ld %ld %ld %ld %ld %ld %ld\n",
                 shader->draws);
             ULONG args[] = {shader->textureBytes,shader->textureLargest,shader->textureEvictions,
-                shader->textureFails,shader->mipUploads};
-            VFPrintf(file, "Texels uploaded bytes %lu largest %lu evicted %lu failed %lu mipChains %lu\n", args);
+                shader->textureFails, shader->mipUploads, shader->textureArenaFallbacks};
+            VFPrintf(file, "Texels uploaded bytes %lu largest %lu evicted %lu failed %lu mipChains %lu arenaFallbacks %lu\n", args);
+            VFPrintf(file, "Draw allocation failures range %lu depth %lu hostVertices %lu hostIndices %lu vertexRegion %lu\n",
+                shader->geometry.failures);
+            ULONG geometry[] = {shader->geometry.hits, shader->geometry.uploads, shader->geometry.largest,
+                shader->geometry.failedBytes, shader->colorFails};
+            VFPrintf(file, "Geometry hits %lu uploads %lu largest %lu failedBytes %lu colorAllocFailures %lu\n", geometry);
+            uint64_t address = intelVertexDmaAddress(shader->native);
+            ULONG address_words[] = {(ULONG)(address >> 32), (ULONG)address};
+            VFPrintf(file, "Vertex DMA bus address %08lx:%08lx\n", address_words);
             Close(file);
         }
         CloseLibrary((struct Library*)DOSBase);
@@ -106,7 +114,7 @@ static LONG capsTrial(APTR context, struct RTG3DCaps* caps)
         .size = sizeof(*caps),
         .maxImageWidth = 4096,
         .maxImageHeight = 4096,
-        .features = RTG3D_CAP_DEPTH_STENCIL | RTG3D_CAP_SHADER_VALIDATION |
+        .features = RTG3D_CAP_DEPTH_STENCIL | RTG3D_CAP_DEPTH_BIAS | RTG3D_CAP_SHADER_VALIDATION |
             RTG3D_CAP_DRAWABLE_READBACK | RTG3D_CAP_IMAGE_TARGET,
         .maxTextureUnits = 16,
         .maxVertexAttributes = 16,
@@ -391,7 +399,7 @@ static LONG validateTrial(APTR context, const struct RTG3DShaderSource* shader, 
     char* log, ULONG logSize)
 {
     struct TrialContext* state = context;
-    return intelRTGValidate(state ? state->shader.exec : NULL, shader, version, log, logSize);
+    return state ? intelRTGValidate(state->shader.exec, shader, version, log, logSize) : RTG3D_INVALID;
 }
 
 static const struct RTG3DShaderOperations ops = {

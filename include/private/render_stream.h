@@ -3,6 +3,9 @@
 
 #include "render_batch.h"
 
+/* Three six-dword cache controls follow the last draw before termination. */
+enum { INTEL_DRAW_STREAM_TRAILER_WORDS = 3 * 6 };
+
 struct IntelDrawLease {
     void* snapshot;
     void (*release)(void* snapshot);

@@ -31,10 +31,83 @@ static bool optionalKernel(const struct IntelEuKernel* k)
     return validKernel(k, 128) || (!k->code && !k->size && !k->first_grf);
 }
 
+struct IntelKernelLayout {
+    uint64_t bytes, offsets[3];
+};
+
+static struct IntelKernelLayout kernelLayout(const struct IntelLinkedColor* program)
+{
+    struct IntelKernelLayout layout = {0};
+    const struct IntelEuKernel* kernels[] = {&program->vs, &program->ps8, &program->ps16};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (kernels[i]->size) {
+            layout.offsets[i] = (layout.bytes + 63) & ~UINT64_C(63);
+            layout.bytes = layout.offsets[i] + kernels[i]->size;
+        }
+    }
+
+    /* GPU instruction fetch can reach the remainder of the final cache line. */
+    layout.bytes = (layout.bytes + 63) & ~UINT64_C(63);
+    return layout;
+}
+
+size_t sizeIntelProgramInstructions(const struct IntelLinkedColor* program)
+{
+    if (!program || !validKernel(&program->vs, 32) || !optionalKernel(&program->ps8) ||
+        !optionalKernel(&program->ps16) || (!program->ps8.size && !program->ps16.size)) {
+        return 0;
+    }
+
+    uint64_t bytes = kernelLayout(program).bytes;
+    return bytes <= SIZE_MAX ? (size_t)bytes : 0;
+}
+
+static void writeProgramInstructions(const struct IntelLinkedColor* program, const struct IntelKernelLayout* layout,
+    volatile uint32_t* instructions)
+{
+    const struct IntelEuKernel* kernels[] = {&program->vs, &program->ps8, &program->ps16};
+    size_t written = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const struct IntelEuKernel* kernel = kernels[i];
+        if (!kernel->size) {
+            continue;
+        }
+
+        size_t start = (size_t)layout->offsets[i] / sizeof(uint32_t);
+        while (written < start) {
+            instructions[written++] = 0;
+        }
+
+        for (size_t j = 0; j < kernel->size; j += sizeof(uint32_t)) {
+            uint32_t word;
+            __builtin_memcpy(&word, kernel->code + j, sizeof(word));
+            instructions[written++] = word;
+        }
+    }
+
+    size_t end = (size_t)layout->bytes / sizeof(uint32_t);
+    while (written < end) {
+        instructions[written++] = 0;
+    }
+}
+
+bool uploadIntelProgramInstructions(const struct IntelLinkedColor* program, volatile uint32_t* instructions,
+    size_t capacity)
+{
+    size_t bytes = sizeIntelProgramInstructions(program);
+    if (!instructions || !bytes || bytes > capacity) {
+        return false;
+    }
+
+    struct IntelKernelLayout layout = kernelLayout(program);
+    writeProgramInstructions(program, &layout, instructions);
+    return true;
+}
+
 bool buildIntelRasterPipeline(const struct IntelLinkedColor* p, const struct IntelUrbLimits* l,
-    uint64_t heap_offset, volatile uint8_t* instructions, size_t instruction_capacity,
+    uint64_t heap_offset, volatile uint32_t* instructions, size_t instruction_capacity,
     uint32_t* words, size_t word_capacity, size_t* instruction_bytes, size_t* word_count, const struct IntelRasterOptions* raster,
-    unsigned vertex_elements)
+    unsigned vertex_elements, bool upload_instructions)
 {
     uint32_t depth[4];
     if (raster && !encodeIntelDepthState(&raster->tests, depth, 4)) {
@@ -44,7 +117,8 @@ bool buildIntelRasterPipeline(const struct IntelLinkedColor* p, const struct Int
     /* VS+PS only, all other programmable stages explicitly disabled. */
     enum { WORDS = 8+22+9+9+4+11+10+5+4+4+5+6+11+2+12+2+2+4+2+2 };
     _Static_assert(WORDS == INTEL_COLOR_PIPELINE_WORDS, "Gen9 linked stage length");
-    if (!p || !l || !instructions || !words || !instruction_bytes || !word_count || word_capacity < WORDS ||
+    if (!p || !l || (upload_instructions && !instructions) || !words || !instruction_bytes || !word_count ||
+        word_capacity < WORDS ||
         (heap_offset & 63) || heap_offset >= (UINT64_C(1) << 47) || !validKernel(&p->vs, 32) ||
         !optionalKernel(&p->ps8) || !optionalKernel(&p->ps16) || (!p->ps8.size && !p->ps16.size) ||
         p->texture_count > 16 || p->vs_read_length > 63 || p->vs_read_offset > 63 || p->vue_slots < 2 ||
@@ -92,26 +166,13 @@ bool buildIntelRasterPipeline(const struct IntelLinkedColor* p, const struct Int
     }
 
     const struct IntelEuKernel* kernels[] = {&p->vs, &p->ps8, &p->ps16};
-    uint64_t used = 0, offsets[3] = {0};
-    for (unsigned i = 0; i < 3; ++i) {
-        if (kernels[i]->size) {
-            offsets[i] = (used + 63) & ~UINT64_C(63);
-            used = offsets[i] + kernels[i]->size;
-        }
-    }
-    /* GPU instruction fetch can reach the remainder of the final cache line. */
-    used = (used + 63) & ~UINT64_C(63);
-    if (used > instruction_capacity || used > (UINT64_C(1) << 47) - heap_offset) {
+    const struct IntelKernelLayout layout = kernelLayout(p);
+    if (layout.bytes > instruction_capacity || layout.bytes > (UINT64_C(1) << 47) - heap_offset) {
         return false;
     }
 
-    for (size_t i = 0; i < (size_t)used; ++i) {
-        instructions[i] = 0;
-    }
-    for (unsigned i = 0; i < 3; ++i) {
-        for (size_t j = 0; j < kernels[i]->size; ++j) {
-            instructions[(size_t)offsets[i] + j] = kernels[i]->code[j];
-        }
+    if (upload_instructions) {
+        writeProgramInstructions(p, &layout, instructions);
     }
 
     uint32_t* w = words;
@@ -161,7 +222,17 @@ bool buildIntelRasterPipeline(const struct IntelLinkedColor* p, const struct Int
     } else if (raster && raster->cull_back) {
         cull = 3;
     }
-    w[1] = intelGpuWord(0x04000003U | (cull << 16) | (raster && raster->front_ccw ? 1U << 21 : 0U));
+    uint32_t raster_flags = 0x04000003U | (cull << 16) | (raster && raster->front_ccw ? 1U << 21 : 0U);
+    if (raster && raster->depth_bias) {
+        union { float value; uint32_t bits; } constant, scale;
+        constant.value = raster->depth_offset_constant;
+        scale.value = raster->depth_offset_scale;
+
+        raster_flags |= 1U << 9; // Global Depth Offset Enable Solid
+        w[2] = intelGpuWord(constant.bits);
+        w[3] = intelGpuWord(scale.bits);
+    }
+    w[1] = intelGpuWord(raster_flags);
     w = next;
 
     next = packet(w, 0x781f, 6); /* SBE: source span in VUE pairs, explicit input assignment */
@@ -183,14 +254,14 @@ bool buildIntelRasterPipeline(const struct IntelLinkedColor* p, const struct Int
     unsigned k0 = p->ps8.size ? 1 : 2;
     unsigned k2 = p->ps8.size && p->ps16.size ? 2 : k0;
     next = packet(w, 0x7820, 12); /* PS: color attachment BTI 0 */
-    offsetWords(w + 1, heap_offset + offsets[k0]);
+    offsetWords(w + 1, heap_offset + layout.offsets[k0]);
     w[3] = intelGpuWord(((1U + p->texture_count + (p->uniform_words[1] != 0)) << 18) | (p->vector_mask ? 1U << 30 : 0U));
     w[6] = intelGpuWord((uint32_t)(l->ps_threads_per_psd - 1) << 23 |
         (p->ps8.size ? 1U : 0U) | (p->ps16.size ? 2U : 0U));
     w[7] = intelGpuWord((uint32_t)kernels[k0]->first_grf << 16 |
         (p->ps8.size && p->ps16.size ? kernels[k2]->first_grf : 0U));
-    offsetWords(w + 8, heap_offset + offsets[k0]);
-    offsetWords(w + 10, heap_offset + offsets[k2]);
+    offsetWords(w + 8, heap_offset + layout.offsets[k0]);
+    offsetWords(w + 10, heap_offset + layout.offsets[k2]);
     w = next;
     next = packet(w, 0x784f, 2); /* PS_EXTRA: valid, attributes, optional shader discard */
     w[1] = intelGpuWord((1U << 31) | (p->input_count ? 1U << 8 : 0U) |
@@ -216,15 +287,15 @@ bool buildIntelRasterPipeline(const struct IntelLinkedColor* p, const struct Int
     next = packet(w, 0x7818, 2);
     w[1] = intelGpuWord(0xffff);
 
-    *instruction_bytes = (size_t)used;
+    *instruction_bytes = (size_t)layout.bytes;
     *word_count = next - words;
     return true;
 }
 
 bool buildIntelColorPipeline(const struct IntelLinkedColor* program, const struct IntelUrbLimits* limits,
-    uint64_t heap_offset, volatile uint8_t* instructions, size_t instruction_capacity,
+    uint64_t heap_offset, volatile uint32_t* instructions, size_t instruction_capacity,
     uint32_t* words, size_t word_capacity, size_t* instruction_bytes, size_t* word_count)
 {
     return buildIntelRasterPipeline(program, limits, heap_offset, instructions, instruction_capacity,
-        words, word_capacity, instruction_bytes, word_count, NULL, program ? program->vertex_element_count : 0);
+        words, word_capacity, instruction_bytes, word_count, NULL, program ? program->vertex_element_count : 0, true);
 }

@@ -7,6 +7,8 @@
 
 struct Intel3DResource;
 struct IntelMipLayout;
+bool intelImageInTexelArena(const struct Intel3DImage* image);
+bool intelMipImageUsesArena(const struct Intel3DContext* context, const struct IntelMipLayout* layout);
 struct Intel3DImage* uploadIntelMipImage(struct Intel3DContext* context, const struct IntelMipLayout* layout,
     const UBYTE* packed);
 
@@ -30,7 +32,10 @@ struct Intel3DDevice {
     struct BoardInfo* board;
     struct Intel3DResource* vertices;
     struct Intel3DResource* images;
+    struct Intel3DResource* programs;
     unsigned contexts;
+    APTR vertex_dma_allocation;
+    struct IntelRcsRegion vertex_dma;
 };
 
 extern const struct Intel3DInterface intel3DInterface;
@@ -40,8 +45,19 @@ struct Intel3DContext* openIntel3DOnBoard(struct Library* library, const struct 
     UWORD width, UWORD height);
 uint64_t queueIntel3DClears(struct Intel3DContext* context, const struct Intel3DClearRect* clears, unsigned count);
 
-struct Intel3DVertices* uploadIntelIndexedVertices(struct Intel3DContext* context, const FLOAT* vertices,
-    ULONG count, UWORD slots, const uint32_t* indices, ULONG index_count);
+struct IntelVertexUpload {
+    struct Intel3DVertices* vertices;
+    volatile uint32_t* words;
+    unsigned index_width;
+};
+
+bool allocIntelVertexUpload(struct Intel3DContext* context, ULONG count, UWORD slots, ULONG index_count,
+    ULONG maximum_index, struct IntelVertexUpload* upload);
+bool publishIntelVertexUpload(struct Intel3DContext* context, const struct IntelVertexUpload* upload);
+#ifdef INTEL_GPU_DIAGNOSTICS
+uint64_t intelVertexDmaAddress(const struct Intel3DContext* context);
+#endif
+
 ULONG intelGeometryCacheBudget(struct Intel3DContext *context);
 
 bool prepareIntelDepthTarget(struct Intel3DContext* context);

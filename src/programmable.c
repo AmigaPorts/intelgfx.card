@@ -13,6 +13,7 @@
 #define __NOLIBBASE__
 #include <proto/exec.h>
 #include <proto/dos.h>
+#include <proto/pcie.h>
 
 enum { POLLS = 8192, ALIGNMENT = 64 };
 
@@ -20,13 +21,14 @@ static const struct IntelUploadBudget upload_budget = {
     .instructions = INTEL_PROGRAM_HEAP,
     .vertices = 1024 * 1024,
     .texels = 4 * 1024 * 1024,
+    .programs = 1024 * 1024,
     .uniforms = 2 * INTEL_PROGRAM_MAX_UNIFORM_WORDS * sizeof(uint32_t)
 };
 
 struct Intel3DContext {
     struct Intel3DDevice* device;
     struct Intel3DResource* resources;
-    struct Intel3DResource* retired_colors;
+    struct Intel3DResource* retired_card_images;
     struct Intel3DResource* solid;
     struct IntelP96Target target;
     struct RenderInfo surface;
@@ -35,7 +37,7 @@ struct Intel3DContext {
     struct IntelDepthAttachment attachments;
     uint64_t last;
     bool closing;
-    bool owns_colors;
+    bool owns_card_images;
 };
 
 struct Intel3DResource {
@@ -48,44 +50,43 @@ struct Intel3DResource {
     struct Intel3DResource* next;
     struct Intel3DResource* arena_next;
     struct Intel3DContext* context;
-    uint32_t bytes, offset, span, index_count, maximum_index;
+    APTR card_allocation;
+    uint32_t bytes, offset, span, index_count, maximum_index, dma_bytes;
     uint8_t slots, index_width;
     bool live;
     _Alignas(4) uint8_t binary[];
 };
 
 struct IntelColorStorage {
-    APTR allocation;
     struct RenderInfo surface;
     struct IntelP96Target target;
 };
 
 /* The retirement worker only transfers ownership. The client releases P96
  * allocations outside the engine semaphore, under the usual board lock. */
-static void freeColors(struct Intel3DContext* context, struct Intel3DResource* retired)
+static void freeCardImages(struct Intel3DContext* context, struct Intel3DResource* retired)
 {
     struct Intel3DDevice* device = context->device;
     struct ExecBase* SysBase = device->hardware->exec;
     while (retired) {
         struct Intel3DResource* next = retired->next;
-        struct IntelColorStorage* storage = (void*)retired->binary;
-        device->board->FreeCardMem(device->board, storage->allocation);
+        device->board->FreeCardMem(device->board, retired->card_allocation);
         FreeMem(retired, retired->bytes);
         retired = next;
     }
 }
 
-static void reapColors(struct Intel3DContext* context)
+static void reapCardImages(struct Intel3DContext* context)
 {
     struct Intel3DDevice* device = context->device;
     struct ExecBase* SysBase = device->hardware->exec;
     ObtainSemaphore(&device->renderer.lock);
-    struct Intel3DResource* retired = context->retired_colors;
-    context->retired_colors = NULL;
+    struct Intel3DResource* retired = context->retired_card_images;
+    context->retired_card_images = NULL;
     ReleaseSemaphore(&device->renderer.lock);
     if (retired) {
         ObtainSemaphore(&device->board->BoardLock);
-        freeColors(context, retired);
+        freeCardImages(context, retired);
         ReleaseSemaphore(&device->board->BoardLock);
     }
 }
@@ -107,7 +108,11 @@ static unsigned colorBytes(ULONG format)
 
 static struct Intel3DResource** arena(struct Intel3DDevice* device, enum IntelResourceKind kind)
 {
-    return kind == INTEL_RESOURCE_VERTICES ? &device->vertices : &device->images;
+    switch (kind) {
+        case INTEL_RESOURCE_VERTICES: return &device->vertices;
+        case INTEL_RESOURCE_PROGRAM: return &device->programs;
+        default: return &device->images;
+    }
 }
 
 static void destroyResource(struct IntelResourceGeneration* generation)
@@ -119,10 +124,17 @@ static void destroyResource(struct IntelResourceGeneration* generation)
         link = &(*link)->next;
     }
     *link = resource->next;
-    if (generation->kind == INTEL_RESOURCE_COLOR_IMAGE) {
-        resource->next = context->retired_colors;
-        context->retired_colors = resource;
+    if (resource->card_allocation) {
+        resource->next = context->retired_card_images;
+        context->retired_card_images = resource;
         return;
+    }
+
+    struct ExecBase* SysBase = context->device->hardware->exec;
+    if (resource->dma_bytes) {
+        ULONG prepared = resource->dma_bytes;
+        CachePostDMA((APTR)(context->device->vertex_dma.cpu + resource->offset / 4),
+            &prepared, DMA_ReadFromRAM);
     }
 
     if (resource->span) {
@@ -133,7 +145,6 @@ static void destroyResource(struct IntelResourceGeneration* generation)
         *link = resource->arena_next;
     }
 
-    struct ExecBase* SysBase = context->device->hardware->exec;
     FreeMem(resource, resource->bytes);
 }
 
@@ -195,6 +206,63 @@ static void destroyTarget(struct IntelResourceGeneration* generation)
     board->FreeCardMem(board, context->allocation);
 }
 
+static void releaseVertexDma(struct Intel3DDevice* device)
+{
+    if (device->vertex_dma_allocation) {
+        struct Library* PCIEBase = device->hardware->pci;
+        ReleaseDMAMemoryForBoard(device->hardware->device, device->vertex_dma_allocation,
+            device->vertex_dma.bytes + 4095);
+        device->vertex_dma_allocation = NULL;
+        device->vertex_dma = (struct IntelRcsRegion){0};
+    }
+}
+
+static void prepareVertexDma(struct Intel3DDevice* device)
+{
+    struct IntelGraphics* hardware = device->hardware;
+    struct Library* PCIEBase = hardware->pci;
+    struct ExecBase* SysBase = hardware->exec;
+    ULONG size = upload_budget.vertices;
+    ULONG allocation_size = size + 4095;
+    UBYTE* allocation = AllocateDMAMemoryForBoard(hardware->device, allocation_size, 0);
+    if (!allocation) {
+        return;
+    }
+
+    ULONG raw = (ULONG)pci_logic_to_physic_addr(allocation, hardware->device);
+    ULONG adjustment = (0UL - raw) & 4095;
+    ULONG bus = raw + adjustment;
+    UBYTE* data = allocation + adjustment;
+    bool valid = raw && allocation_size - 1 <= ~raw && !((uintptr_t)data & (ALIGNMENT - 1));
+
+    /* PPGTT identifies the GPU bus pages, independently of the 68k
+     * pointer. Require a contiguous translation and a lossless inverse. */
+    for (ULONG offset = 0; valid && offset < size; offset += 4096) {
+        valid = (ULONG)pci_logic_to_physic_addr(data + offset, hardware->device) == bus + offset &&
+            pci_physic_to_logic_addr((APTR)(bus + offset), hardware->device) == data + offset &&
+            (ULONG)pci_logic_to_physic_addr(data + offset + 4095, hardware->device) == bus + offset + 4095;
+    }
+
+    if (valid) {
+        ULONG prepared = size;
+        /* Exec prepares the CPU mapping. The independent PCI translation
+         * above supplies the address the GPU must use. */
+        APTR cpu_physical = CachePreDMA(data, &prepared, DMA_ReadFromRAM);
+        valid = cpu_physical && prepared == size;
+        if (cpu_physical) {
+            CachePostDMA(data, &prepared, DMA_ReadFromRAM);
+        }
+    }
+
+    if (!valid) {
+        ReleaseDMAMemoryForBoard(hardware->device, allocation, allocation_size);
+        return;
+    }
+
+    device->vertex_dma_allocation = allocation;
+    device->vertex_dma = (struct IntelRcsRegion){.cpu = (volatile uint32_t*)data, .physical = bus, .bytes = size};
+}
+
 struct Intel3DContext* openIntel3D(struct Intel3DDevice* device, ULONG format, UWORD width, UWORD height)
 {
     unsigned cpp = colorBytes(format);
@@ -220,8 +288,21 @@ struct Intel3DContext* openIntel3D(struct Intel3DDevice* device, ULONG format, U
     /* The board lock serializes setup and forcewake changes with Picasso96's
      * independent copy engine. Leave the existing BCS context active. */
     if (!device->contexts) {
-        if ((device->renderer.board && !closeIntelRenderOwner(&device->renderer, POLLS)) ||
-            !openIntelRenderOwner(&device->renderer, device->hardware, device->scanout, board, &upload_budget, POLLS)) {
+        bool ready = !device->renderer.board || closeIntelRenderOwner(&device->renderer, POLLS);
+        if (ready) {
+            releaseVertexDma(device);
+            prepareVertexDma(device);
+            const struct IntelRcsRegion* dma = device->vertex_dma_allocation ? &device->vertex_dma : NULL;
+            ready = openIntelRenderOwner(&device->renderer, device->hardware, device->scanout, board, &upload_budget,
+                dma, POLLS);
+            if (!ready && dma && !device->renderer.board) {
+                releaseVertexDma(device);
+                ready = openIntelRenderOwner(&device->renderer, device->hardware, device->scanout, board, &upload_budget,
+                    NULL, POLLS);
+            }
+        }
+
+        if (!ready) {
             board->FreeCardMem(board, context->allocation);
             FreeMem(context, sizeof(*context));
             return NULL;
@@ -264,6 +345,22 @@ bool prepareIntelDepthTarget(struct Intel3DContext* context)
     return ready;
 }
 
+static void keepProgramInstructions(struct Intel3DResource* resource)
+{
+    struct Intel3DDevice* device = resource->context->device;
+    struct IntelP96Program* program = &resource->program;
+    const struct IntelRcsRegion* instructions = &device->renderer.workspace.storage[INTEL_RENDER_PROGRAMS];
+    size_t bytes = sizeIntelProgramInstructions(&program->linked);
+    if (!instructions->cpu || !bytes || !reserveUpload(resource, INTEL_RENDER_PROGRAMS, bytes)) {
+        return;
+    }
+
+    if (uploadIntelProgramInstructions(&program->linked, instructions->cpu + resource->offset / 4, bytes)) {
+        program->instruction_offset = resource->offset;
+        program->instruction_bytes = bytes;
+    }
+}
+
 static struct Intel3DProgram* createProgram(struct Intel3DContext* context, const void* binary, ULONG bytes)
 {
     struct IntelLinkedColor checked;
@@ -282,6 +379,8 @@ static struct Intel3DProgram* createProgram(struct Intel3DContext* context, cons
             !resource->program.linked.reflected) {
             dropIntelGeneration(&resource->generation);
             resource = NULL;
+        } else {
+            keepProgramInstructions(resource);
         }
     }
     ReleaseSemaphore(&device->renderer.lock);
@@ -312,12 +411,20 @@ static void deleteProgram(struct Intel3DContext* context, struct Intel3DProgram*
 
 typedef uint32_t VertexWord __attribute__((may_alias));
 
-static struct Intel3DResource* uploadVertexWords(struct Intel3DContext* context,
-    const VertexWord* words, uint32_t bytes, UWORD slots, const uint32_t* indices, ULONG index_count, ULONG maximum_index)
+static bool allocVertexWords(struct Intel3DContext* context, uint32_t bytes, UWORD slots, ULONG index_count,
+    ULONG maximum_index, struct IntelVertexUpload* upload)
 {
-    unsigned width = maximum_index <= UINT8_MAX ? 1 : maximum_index <= UINT16_MAX ? 2 : 4;
     struct Intel3DDevice* device = context->device;
-    const struct IntelRcsRegion* upload = &device->renderer.workspace.storage[INTEL_RENDER_VERTICES];
+    const struct IntelRcsRegion* storage = &device->renderer.workspace.storage[INTEL_RENDER_VERTICES];
+    if (bytes > storage->bytes) {
+        return false;
+    }
+
+    unsigned width = maximum_index <= UINT8_MAX ? 1 : maximum_index <= UINT16_MAX ? 2 : 4;
+    if (index_count > ((storage->bytes - bytes) & ~3UL) / width) {
+        return false;
+    }
+
     struct ExecBase* SysBase = device->hardware->exec;
     ObtainSemaphore(&device->renderer.lock);
     struct Intel3DResource* resource = newResource(context, INTEL_RESOURCE_VERTICES, 0);
@@ -325,46 +432,78 @@ static struct Intel3DResource* uploadVertexWords(struct Intel3DContext* context,
         dropIntelGeneration(&resource->generation);
         resource = NULL;
     }
-    if (resource) {
-        volatile uint32_t* output = upload->cpu + resource->offset / 4;
-        for (uint32_t i = 0; i < bytes / 4; ++i) {
-            output[i] = intelGpuWord(words[i]);
-        }
 
-        /* CPU writes into this aperture are aligned dwords. Form the GPU's
-         * byte/word order before writing, including a partial final dword. */
-        for (uint32_t i = 0; i < index_count; i += 4 / width) {
-            uint32_t word = 0;
-            for (unsigned j = 0; j < 4 / width && j < index_count - i; ++j) {
-                word |= indices[i + j] << (8 * width * j);
-            }
-            output[(bytes + i * width) / 4] = intelGpuWord(word);
-        }
+    if (resource) {
         resource->index_width = width;
         resource->index_count = index_count;
         resource->maximum_index = maximum_index;
         resource->vertices.address = device->renderer.workspace.maps[INTEL_RENDER_VERTICES].address + resource->offset;
         resource->vertices.bytes = bytes;
         resource->slots = slots;
+        *upload = (struct IntelVertexUpload){ (void*)resource, storage->cpu + resource->offset / 4, width };
     }
     ReleaseSemaphore(&device->renderer.lock);
-    return resource;
+    return resource != NULL;
+}
+
+bool allocIntelVertexUpload(struct Intel3DContext* context, ULONG count, UWORD slots, ULONG index_count,
+    ULONG maximum_index, struct IntelVertexUpload* upload)
+{
+    if (!context || context->closing || !count || !slots || slots > INTEL_PROGRAM_MAX_ATTRIBUTES ||
+        count > UINT32_MAX / (16 * slots) || (index_count && maximum_index >= count)) {
+        return false;
+    }
+
+    return allocVertexWords(context, count * 16 * slots, slots, index_count, maximum_index, upload);
+}
+
+bool publishIntelVertexUpload(struct Intel3DContext* context, const struct IntelVertexUpload* upload)
+{
+    if (!context->device->vertex_dma_allocation) {
+        return true;
+    }
+
+    struct Intel3DResource* resource = (void*)upload->vertices;
+    struct ExecBase* SysBase = context->device->hardware->exec;
+    ULONG prepared = resource->span;
+
+    APTR cpu_physical = CachePreDMA((APTR)upload->words, &prepared, DMA_ReadFromRAM);
+    if (!cpu_physical || prepared != resource->span) {
+        if (cpu_physical) {
+            CachePostDMA((APTR)upload->words, &prepared, DMA_ReadFromRAM);
+        }
+        deleteResource(context, resource, INTEL_RESOURCE_VERTICES);
+        return false;
+    }
+
+    resource->dma_bytes = prepared;
+    return true;
+}
+
+#ifdef INTEL_GPU_DIAGNOSTICS
+uint64_t intelVertexDmaAddress(const struct Intel3DContext* context)
+{
+    return context->device->vertex_dma.physical;
+}
+#endif
+
+static void writeVertexWords(volatile uint32_t* destination, const VertexWord* source, uint32_t words)
+{
+    for (uint32_t i = 0; i < words; ++i) {
+        destination[i] = intelGpuWord(source[i]);
+    }
 }
 
 static struct Intel3DVertices* uploadVertices(struct Intel3DContext* context,
     const FLOAT* attributes, ULONG count, UWORD slots)
 {
-    if (!context || context->closing || !attributes || ((uintptr_t)attributes & 1) ||
-        !count || !slots || slots > INTEL_PROGRAM_MAX_ATTRIBUTES) {
+    struct IntelVertexUpload upload;
+    if (!attributes || ((uintptr_t)attributes & 1) || !allocIntelVertexUpload(context, count, slots, 0, 0, &upload)) {
         return NULL;
     }
 
-    const struct IntelRcsRegion* upload = &context->device->renderer.workspace.storage[INTEL_RENDER_VERTICES];
-    if (count > upload->bytes / (16 * slots)) {
-        return NULL;
-    }
-
-    return (void*)uploadVertexWords(context, (const VertexWord*)attributes, count * 16 * slots, slots, NULL, 0, 0);
+    writeVertexWords(upload.words, (const VertexWord*)attributes, count * slots * 4);
+    return publishIntelVertexUpload(context, &upload) ? upload.vertices : NULL;
 }
 
 ULONG intelGeometryCacheBudget(struct Intel3DContext *context)
@@ -373,86 +512,153 @@ ULONG intelGeometryCacheBudget(struct Intel3DContext *context)
     return context->device->renderer.workspace.storage[INTEL_RENDER_VERTICES].bytes / 2;
 }
 
-struct Intel3DVertices* uploadIntelIndexedVertices(struct Intel3DContext* context, const FLOAT* attributes,
-    ULONG count, UWORD slots, const uint32_t* indices, ULONG index_count)
-{
-    if (!context || context->closing || !attributes || !indices || !index_count || !count ||
-        !slots || slots > INTEL_PROGRAM_MAX_ATTRIBUTES) {
-        return NULL;
-    }
-    const struct IntelRcsRegion* storage = &context->device->renderer.workspace.storage[INTEL_RENDER_VERTICES];
-    if (count > storage->bytes / (16 * slots)) {
-        return NULL;
-    }
-    ULONG bytes = count * 16 * slots;
-    ULONG largest = 0;
-    for (ULONG i = 0; i < index_count; ++i) {
-        if (indices[i] >= count) return NULL;
-        if (indices[i] > largest) largest = indices[i];
-    }
-    unsigned width = largest <= UINT8_MAX ? 1 : largest <= UINT16_MAX ? 2 : 4;
-    if (index_count > ((storage->bytes - bytes) & ~3UL) / width) return NULL;
-    return (void*)uploadVertexWords(context, (const VertexWord*)attributes, bytes, slots, indices, index_count, largest);
-}
-
 static void deleteVertices(struct Intel3DContext* context, struct Intel3DVertices* vertices)
 {
     deleteResource(context, (void*)vertices, INTEL_RESOURCE_VERTICES);
 }
 
+static struct Intel3DResource* allocCardImage(struct Intel3DContext* context, const struct IntelMipLayout* layout,
+    enum IntelResourceKind kind, uintptr_t* memory)
+{
+    if (!layout->bytes || layout->bytes > UINT32_MAX - (ALIGNMENT - 1)) {
+        return NULL;
+    }
+
+    reapCardImages(context);
+    struct Intel3DDevice* device = context->device;
+    struct ExecBase* SysBase = device->hardware->exec;
+    struct BoardInfo* board = device->board;
+    ObtainSemaphore(&board->BoardLock);
+    APTR allocation = board->AllocCardMem(board, layout->bytes + ALIGNMENT - 1, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+    if (!allocation) {
+        ReleaseSemaphore(&board->BoardLock);
+        return NULL;
+    }
+
+    uintptr_t base = ((uintptr_t)allocation + ALIGNMENT - 1) & ~(uintptr_t)(ALIGNMENT - 1);
+    unsigned width = layout->level[0].width, height = layout->level[0].height;
+    struct IntelRenderOwner* owner = &device->renderer;
+    struct IntelRenderSurface image;
+    int index = bindIntelP96Image(&owner->workspace.aperture, base, layout->bytes,
+        width, height, layout->levels, owner->limits.mocs_index, &image);
+
+    struct Intel3DResource* resource = NULL;
+    if (index >= 0 && image.pitch == layout->pitch && image.allocation_size == layout->bytes) {
+        ObtainSemaphore(&owner->lock);
+        bool render_target = kind == INTEL_RESOURCE_COLOR_IMAGE;
+        resource = newResource(context, kind, render_target ? sizeof(struct IntelColorStorage) : 0);
+        if (resource) {
+            resource->card_allocation = allocation;
+            resource->texture.mapping = INTEL_RENDER_PIXELS + index;
+            resource->texture.levels = layout->levels;
+            resource->texture.image = image;
+            context->owns_card_images = true;
+            *memory = base;
+
+            if (render_target) {
+                struct IntelColorStorage* storage = (void*)resource->binary;
+                storage->surface = (struct RenderInfo){.Memory = (APTR)base, .BytesPerRow = layout->pitch,
+                    .RGBFormat = RGBFB_R8G8B8A8};
+                storage->target = (struct IntelP96Target){.image = &storage->surface, .width = width, .height = height,
+                    .color_image = &resource->texture};
+            }
+        }
+        ReleaseSemaphore(&owner->lock);
+    }
+
+    if (!resource) {
+        board->FreeCardMem(board, allocation);
+    }
+    ReleaseSemaphore(&board->BoardLock);
+    return resource;
+}
+
+bool intelMipImageUsesArena(const struct Intel3DContext* context, const struct IntelMipLayout* layout)
+{
+    return layout->bytes <= context->device->renderer.workspace.storage[INTEL_RENDER_TEXELS].bytes;
+}
+
+bool intelImageInTexelArena(const struct Intel3DImage* image)
+{
+    const struct Intel3DResource* resource = (const void*)image;
+    return resource->texture.mapping == INTEL_RENDER_TEXELS;
+}
+
+static struct Intel3DResource* allocArenaImage(struct Intel3DContext* context, const struct IntelMipLayout* layout,
+    uintptr_t* memory)
+{
+    struct IntelRenderOwner* owner = &context->device->renderer;
+    struct Intel3DResource* resource = newResource(context, INTEL_RESOURCE_TEXTURE, 0);
+    if (!resource) {
+        return NULL;
+    }
+
+    if (!reserveUpload(resource, INTEL_RENDER_TEXELS, layout->bytes)) {
+        dropIntelGeneration(&resource->generation);
+        return NULL;
+    }
+
+    const struct IntelRcsMapping* map = &owner->workspace.maps[INTEL_RENDER_TEXELS];
+    resource->texture.mapping = INTEL_RENDER_TEXELS;
+    resource->texture.levels = layout->levels;
+    resource->texture.image = (struct IntelRenderSurface){map->address + resource->offset, layout->bytes,
+        layout->level[0].width, layout->level[0].height, layout->pitch, INTEL_RENDER_RGBA8, owner->limits.mocs_index};
+
+    uint8_t descriptor[64];
+    if (!encodeIntelMipImage(&resource->texture.image, layout->levels, descriptor)) {
+        dropIntelGeneration(&resource->generation);
+        return NULL;
+    }
+
+    const struct IntelRcsRegion* storage = &owner->workspace.storage[INTEL_RENDER_TEXELS];
+    *memory = (uintptr_t)(storage->cpu + resource->offset / 4);
+    return resource;
+}
+
 static struct Intel3DImage* uploadImage(struct Intel3DContext* context,
     const UBYTE* rgba, UWORD width, UWORD height, ULONG source_pitch)
 {
-    if (!context || context->closing || !rgba || !width || !height || width > 16384 || height > 16384 ||
+    struct IntelMipLayout layout;
+    if (!context || context->closing || !rgba || !intelMipLayout(width, height, 1, &layout) ||
         source_pitch < 4U * width || source_pitch > UINT32_MAX / height) {
         return NULL;
     }
 
     struct Intel3DDevice* device = context->device;
-    const struct IntelRcsRegion* upload = &device->renderer.workspace.storage[INTEL_RENDER_TEXELS];
-    uint32_t pitch = alignedSize((uint32_t)width * 4);
-    uint32_t rows = (height + 3U) & ~3U;
-    if (rows > (upload->bytes - ALIGNMENT) / pitch) {
-        return NULL;
+    struct ExecBase* SysBase = device->hardware->exec;
+    bool use_arena = intelMipImageUsesArena(context, &layout);
+    uintptr_t memory;
+    struct Intel3DResource* resource;
+    if (use_arena) {
+        ObtainSemaphore(&device->renderer.lock);
+        resource = allocArenaImage(context, &layout, &memory);
+    } else {
+        resource = allocCardImage(context, &layout, INTEL_RESOURCE_TEXTURE, &memory);
     }
 
-    struct ExecBase* SysBase = device->hardware->exec;
-    ObtainSemaphore(&device->renderer.lock);
-    uint32_t bytes = pitch * rows + ALIGNMENT;
-    struct Intel3DResource* resource = newResource(context, INTEL_RESOURCE_TEXTURE, 0);
-    if (resource && !reserveUpload(resource, INTEL_RENDER_TEXELS, bytes)) {
-        dropIntelGeneration(&resource->generation);
-        resource = NULL;
-    }
     if (resource) {
-        const struct IntelRcsMapping* map = &device->renderer.workspace.maps[INTEL_RENDER_TEXELS];
-        resource->texture.mapping = INTEL_RENDER_TEXELS;
-        resource->texture.image = (struct IntelRenderSurface){map->address + resource->offset,
-            bytes, width, height, pitch, INTEL_RENDER_RGBA8, device->renderer.limits.mocs_index};
-        uint8_t descriptor[64];
-        if (!encodeIntelSampledImage(&resource->texture.image, descriptor)) {
-            dropIntelGeneration(&resource->generation);
-            resource = NULL;
-        }
-    }
-    if (resource) {
-        volatile uint32_t* output = upload->cpu + resource->offset / 4;
+        unsigned pitch_words = layout.pitch / sizeof(uint32_t);
+        volatile uint32_t* output = (void*)memory;
         for (unsigned y = 0; y < height; ++y) {
             CopyMem((APTR)rgba, (APTR)output, 4U * width);
-            for (unsigned x = width; x < pitch / 4; ++x) {
+            for (unsigned x = width; x < pitch_words; ++x) {
                 output[x] = 0;
             }
             if (y + 1U < height) {
                 rgba += source_pitch;
             }
-            output += pitch / 4;
+            output += pitch_words;
         }
-        uint32_t padding = (rows - height) * pitch + ALIGNMENT;
-        for (uint32_t i = 0; i < padding / 4; ++i) {
+
+        uint32_t padding = (layout.rows - height) * layout.pitch + ALIGNMENT;
+        for (uint32_t i = 0; i < padding / sizeof(uint32_t); ++i) {
             output[i] = 0;
         }
     }
-    ReleaseSemaphore(&device->renderer.lock);
+
+    if (use_arena) {
+        ReleaseSemaphore(&device->renderer.lock);
+    }
     return (void*)resource;
 }
 
@@ -461,32 +667,31 @@ static struct Intel3DImage* uploadImage(struct Intel3DContext* context,
 struct Intel3DImage* uploadIntelMipImage(struct Intel3DContext* context, const struct IntelMipLayout* layout,
     const UBYTE* packed)
 {
-    if (!context || context->closing || !packed || !layout) return NULL;
+    if (!context || context->closing || !packed || !layout) {
+        return NULL;
+    }
+
     struct Intel3DDevice* device = context->device;
     struct ExecBase* SysBase = device->hardware->exec;
-    ObtainSemaphore(&device->renderer.lock);
-    struct Intel3DResource* resource = newResource(context, INTEL_RESOURCE_TEXTURE, 0);
-    if (resource && !reserveUpload(resource, INTEL_RENDER_TEXELS, layout->bytes)) {
-        dropIntelGeneration(&resource->generation);
-        resource = NULL;
-    }
-    if (resource) {
-        const struct IntelRcsMapping* map = &device->renderer.workspace.maps[INTEL_RENDER_TEXELS];
-        resource->texture.mapping = INTEL_RENDER_TEXELS;
-        resource->texture.levels = layout->levels;
-        resource->texture.image = (struct IntelRenderSurface){map->address + resource->offset, layout->bytes,
-            layout->level[0].width, layout->level[0].height, layout->pitch,
-            INTEL_RENDER_RGBA8, device->renderer.limits.mocs_index};
-        uint8_t descriptor[64];
-        if (encodeIntelMipImage(&resource->texture.image, layout->levels, descriptor)) {
-            const struct IntelRcsRegion* storage = &device->renderer.workspace.storage[INTEL_RENDER_TEXELS];
-            CopyMem((APTR)packed, (APTR)(storage->cpu + resource->offset / 4), layout->bytes);
-        } else {
-            dropIntelGeneration(&resource->generation);
-            resource = NULL;
+    uintptr_t memory;
+    if (intelMipImageUsesArena(context, layout)) {
+        ObtainSemaphore(&device->renderer.lock);
+        struct Intel3DResource* resource = allocArenaImage(context, layout, &memory);
+        if (resource) {
+            CopyMem((APTR)packed, (APTR)memory, layout->bytes);
+        }
+        ReleaseSemaphore(&device->renderer.lock);
+        if (resource) {
+            return (void*)resource;
         }
     }
-    ReleaseSemaphore(&device->renderer.lock);
+
+    /* A referenced generation still owns its arena range even after its
+     * GL image is deleted. Allocate elsewhere before evicting live images. */
+    struct Intel3DResource* resource = allocCardImage(context, layout, INTEL_RESOURCE_TEXTURE, &memory);
+    if (resource) {
+        CopyMem((APTR)packed, (APTR)memory, layout->bytes);
+    }
     return (void*)resource;
 }
 
@@ -499,45 +704,12 @@ struct Intel3DImage* createIntelColorImage(struct Intel3DContext* context, unsig
         return NULL;
     }
 
-    reapColors(context);
-    struct Intel3DDevice* device = context->device;
-    struct ExecBase* SysBase = device->hardware->exec;
-    struct BoardInfo* board = device->board;
-    ObtainSemaphore(&board->BoardLock);
-    APTR allocation = board->AllocCardMem(board, layout.bytes + ALIGNMENT - 1, FALSE, FALSE, 0, NULL, RGBFB_NONE);
-    if (!allocation) {
-        ReleaseSemaphore(&board->BoardLock);
-        return NULL;
-    }
-
-    uintptr_t memory = ((uintptr_t)allocation + ALIGNMENT - 1) & ~(uintptr_t)(ALIGNMENT - 1);
-    struct IntelRenderSurface color;
-    struct IntelRenderOwner* owner = &device->renderer;
-    int index = bindIntelP96ColorImage(&owner->workspace.aperture, memory, layout.bytes,
-        width, height, owner->limits.mocs_index, &color);
-    struct Intel3DResource* resource = NULL;
-    if (index >= 0) {
-        ObtainSemaphore(&owner->lock);
-        resource = newResource(context, INTEL_RESOURCE_COLOR_IMAGE, sizeof(struct IntelColorStorage));
-        if (resource) {
-            struct IntelColorStorage* storage = (void*)resource->binary;
-            resource->texture.mapping = INTEL_RENDER_PIXELS + index;
-            resource->texture.levels = 1;
-            resource->texture.image = color;
-            context->owns_colors = true;
-            storage->allocation = allocation;
-            storage->surface = (struct RenderInfo){.Memory=(void*)memory,.BytesPerRow=layout.pitch,.RGBFormat=RGBFB_R8G8B8A8};
-            storage->target = (struct IntelP96Target){.image=&storage->surface,.width=width,.height=height,
-                .color_image=&resource->texture};
-        }
-        ReleaseSemaphore(&owner->lock);
-    }
+    uintptr_t memory;
+    struct Intel3DResource* resource = allocCardImage(context, &layout, INTEL_RESOURCE_COLOR_IMAGE, &memory);
     if (resource) {
+        struct ExecBase* SysBase = context->device->hardware->exec;
         CopyMem((APTR)packed, (APTR)memory, layout.bytes);
-    } else {
-        board->FreeCardMem(board, allocation);
     }
-    ReleaseSemaphore(&board->BoardLock);
     return (void*)resource;
 }
 
@@ -563,9 +735,12 @@ static void deleteImage(struct Intel3DContext* context, struct Intel3DImage* ima
 {
     if (intelColorImageSurface(context, image)) {
         deleteResource(context, (void*)image, INTEL_RESOURCE_COLOR_IMAGE);
-        reapColors(context);
     } else {
         deleteResource(context, (void*)image, INTEL_RESOURCE_TEXTURE);
+    }
+
+    if (context && context->owns_card_images) {
+        reapCardImages(context);
     }
 }
 
@@ -665,7 +840,9 @@ static BOOL finish(struct Intel3DContext* context)
     }
 
     context->last = 0;
-    if (context->owns_colors) reapColors(context);
+    if (context->owns_card_images) {
+        reapCardImages(context);
+    }
     return TRUE;
 }
 
@@ -816,7 +993,13 @@ static struct Intel3DResource* uploadClearTriangle(struct Intel3DContext* contex
         0x40400000, 0xbf800000, 0, 0x3f800000, color,
         0xbf800000, 0x40400000, 0, 0x3f800000, color
     };
-    return uploadVertexWords(context, triangle, sizeof(triangle), 0, NULL, 0, 0);
+    struct IntelVertexUpload upload;
+    if (!allocVertexWords(context, sizeof(triangle), 0, 0, 0, &upload)) {
+        return NULL;
+    }
+
+    writeVertexWords(upload.words, triangle, sizeof(triangle) / sizeof(triangle[0]));
+    return publishIntelVertexUpload(context, &upload) ? (void*)upload.vertices : NULL;
 }
 
 static uint64_t queueColorClears(struct Intel3DContext* context, const struct Intel3DClearRect* clears,
@@ -844,6 +1027,7 @@ static uint64_t queueColorClears(struct Intel3DContext* context, const struct In
         context->solid = newResource(context, INTEL_RESOURCE_PROGRAM, 0);
         if (context->solid) {
             context->solid->program.linked = *intelRcsColorProgram();
+            keepProgramInstructions(context->solid);
         }
         ReleaseSemaphore(&owner->lock);
         if (!context->solid) {
@@ -937,10 +1121,12 @@ static BOOL closeContext(struct Intel3DContext* context)
     while (context->resources) {
         dropIntelGeneration(&context->resources->generation);
     }
-    if (!last) {
+    if (last) {
+        releaseVertexDma(device);
+    } else {
         ReleaseSemaphore(&device->renderer.lock);
     }
-    freeColors(context, context->retired_colors);
+    freeCardImages(context, context->retired_card_images);
     dropIntelGeneration(&context->target.generation);
     --device->contexts;
     ReleaseSemaphore(&board->BoardLock);

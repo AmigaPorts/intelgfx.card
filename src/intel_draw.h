@@ -15,10 +15,22 @@ struct IntelDrawBuffer {
 
 struct ExecBase;
 
+#ifdef INTEL_GPU_DIAGNOSTICS
+enum IntelDrawAllocation {
+    INTEL_DRAW_ALLOCATION_RANGE, INTEL_DRAW_ALLOCATION_DEPTH,
+    INTEL_DRAW_ALLOCATION_HOST_VERTICES, INTEL_DRAW_ALLOCATION_HOST_INDICES,
+    INTEL_DRAW_ALLOCATION_VERTEX_REGION, INTEL_DRAW_ALLOCATION_COUNT
+};
+#endif
+
 struct IntelGeometryCache {
     struct IntelGeometryEntry *first;
     unsigned count;
     ULONG bytes;
+#ifdef INTEL_GPU_DIAGNOSTICS
+    ULONG failures[INTEL_DRAW_ALLOCATION_COUNT];
+    ULONG hits, uploads, largest, failedBytes;
+#endif
 };
 
 void invalidateIntelGeometry(struct ExecBase *exec, const struct Intel3DInterface *api, struct Intel3DContext *ctx,

@@ -15,6 +15,8 @@ struct RTGProgram {
     UBYTE *binary;
     struct IntelLinkedColor layout;
     struct IntelProgramReflection reflection;
+    UWORD sampler_first;
+    UWORD sampler_end;
     ULONG *uniforms[2];
 };
 
@@ -73,6 +75,22 @@ LONG intelRTGCreateProgram(struct RTGShaderContext *ctx, const struct RTG3DProgr
 
     rc = RTG3D_INVALID;
     if (!readIntelReflectedProgram(p->binary, bytes, &p->layout, &p->reflection)) goto fail;
+
+    // Sampler slots are fixed at link time. Keep their record range so a
+    // textured draw only visits the relevant part of the reflection table.
+    p->sampler_first = p->reflection.count;
+    if (p->layout.texture_count) {
+        for (unsigned i = 0; i < p->reflection.count; ++i) {
+            struct IntelProgramSymbol s;
+            getIntelProgramSymbol(&p->reflection, i, &s);
+            if (s.kind == INTEL_PROGRAM_SAMPLER && s.placement[1] != UINT32_MAX) {
+                if (i < p->sampler_first) {
+                    p->sampler_first = i;
+                }
+                p->sampler_end = i + 1;
+            }
+        }
+    }
 
     rc = RTG3D_NO_MEMORY;
     for (unsigned s = 0; s < 2; ++s) {
@@ -257,11 +275,13 @@ static BOOL samplerWrap(ULONG mode, UBYTE *wrap)
 /* Preserve all current bindings while installing another sampled image.
  * Each evicted image can be recreated from its shadow. Queued work holds
  * its own native generation until its fence retires. */
-static bool evictTexture(struct RTGShaderContext* ctx, const struct RTG3DBindings* bind)
+static bool evictTexture(struct RTGShaderContext* ctx, const struct RTG3DBindings* bind, bool use_arena)
 {
     struct RTGBuffer* oldest = NULL;
     for (struct RTGBuffer* b = ctx->buffers; b; b = b->next) {
-        if (!b->image || b->named) continue;
+        if (!b->image || b->named || (!use_arena && intelImageInTexelArena(b->image))) {
+            continue;
+        }
         bool bound = false;
         for (ULONG i = 0; i < bind->textureCount; ++i) {
             if (bind->textures[i].image == b->handle) {
@@ -288,7 +308,7 @@ static LONG lookupSamplers(struct RTGShaderContext *ctx, const struct RTGProgram
     const struct RTG3DBindings *bind, struct Intel3DSampler smp[16], uint8_t mip_modes[16])
 {
     unsigned present = 0;
-    for (ULONG i = 0; i < p->reflection.count; ++i) {
+    for (ULONG i = p->sampler_first; i < p->sampler_end; ++i) {
         struct IntelProgramSymbol s;
         if (!getIntelProgramSymbol(&p->reflection, i, &s)) return RTG3D_INVALID;
         if (s.kind != INTEL_PROGRAM_SAMPLER || s.placement[1] == UINT32_MAX) continue;
@@ -322,9 +342,10 @@ static LONG lookupSamplers(struct RTGShaderContext *ctx, const struct RTGProgram
                 return RTG3D_UNSUPPORTED;
             if (mip && b->defined != (1U << b->layout->levels) - 1) return RTG3D_INVALID;
             if (!b->image) {
+                bool use_arena = intelMipImageUsesArena(ctx->native, b->layout);
                 do {
                     b->image = uploadIntelMipImage(ctx->native, b->layout, b->data);
-                } while (!b->image && evictTexture(ctx, bind));
+                } while (!b->image && evictTexture(ctx, bind, use_arena));
                 if (!b->image) {
 #ifdef INTEL_GPU_DIAGNOSTICS
                     ++ctx->textureFails;
@@ -332,6 +353,9 @@ static LONG lookupSamplers(struct RTGShaderContext *ctx, const struct RTGProgram
                     return RTG3D_NO_MEMORY;
                 }
 #ifdef INTEL_GPU_DIAGNOSTICS
+                if (use_arena && !intelImageInTexelArena(b->image)) {
+                    ++ctx->textureArenaFallbacks;
+                }
                 ctx->textureBytes += b->layout->bytes;
                 if (b->layout->bytes > ctx->textureLargest) ctx->textureLargest = b->layout->bytes;
                 if (b->layout->levels > 1) ++ctx->mipUploads;
@@ -363,7 +387,12 @@ LONG intelRTGColorTarget(struct RTGShaderContext* ctx, const struct RTG3DTarget*
 
     if (!b->named) {
         struct Intel3DImage* storage = createIntelColorImage(ctx->native, b->width, b->height, b->data);
-        if (!storage) return RTG3D_NO_MEMORY;
+        if (!storage) {
+#ifdef INTEL_GPU_DIAGNOSTICS
+            ++ctx->colorFails;
+#endif
+            return RTG3D_NO_MEMORY;
+        }
         if (b->image) ctx->api->deleteImage(ctx->native, b->image);
         b->image = storage;
         b->named = true;

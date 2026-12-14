@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "render_workspace.h"
+#include "render_stream.h"
 
 enum { PAGE = 4096 };
 static const uint64_t pixel_va = UINT64_C(1) << 32;
@@ -10,9 +11,9 @@ static uint64_t roundPages(uint64_t bytes)
 }
 
 static uint32_t planWorkspace(const struct IntelUploadBudget* budget, uint32_t board_bytes,
-    struct IntelRcsMapping maps[INTEL_RENDER_PIXELS + 2], uint32_t* table_bytes)
+    struct IntelRcsMapping maps[INTEL_RENDER_PIXELS + 2], uint32_t* table_bytes, bool dma_vertices)
 {
-    if (!budget || !budget->instructions || !budget->vertices || !budget->texels ||
+    if (!budget || !budget->instructions || !budget->vertices || !budget->texels || !budget->programs ||
         !board_bytes || (board_bytes & 4095)) {
         return 0;
     }
@@ -21,8 +22,24 @@ static uint32_t planWorkspace(const struct IntelUploadBudget* budget, uint32_t b
      * the alignment-checked EU instruction heap. These are private virtual
      * addresses in the card's PPGTT, independent of firmware BAR placement. */
     uint64_t heap = 3 * PAGE + roundPages(budget->instructions) + roundPages(budget->uniforms);
-    uint64_t sizes[INTEL_RENDER_PIXELS] = {heap, roundPages(budget->vertices), roundPages(budget->texels),
-        PAGE, PAGE, heap, heap, heap, PAGE, PAGE};
+    uint64_t sizes[INTEL_RENDER_PIXELS] = {
+        [INTEL_RENDER_VERTICES] = roundPages(budget->vertices),
+        [INTEL_RENDER_TEXELS] = roundPages(budget->texels),
+        [INTEL_RENDER_SYNC] = PAGE,
+        [INTEL_RENDER_INITIAL] = PAGE,
+        [INTEL_RENDER_PROGRAMS] = roundPages(budget->programs)
+    };
+
+    for (unsigned i = INTEL_RENDER_FIRST_HEAP; i < INTEL_RENDER_FIRST_STREAM; ++i) {
+        sizes[i] = heap;
+    }
+
+    uint64_t commands = (INTEL_RENDER_DRAWS_PER_STREAM * INTEL_DRAW_MAX_WORDS +
+        INTEL_DRAW_STREAM_TRAILER_WORDS) * sizeof(uint32_t);
+    for (unsigned i = INTEL_RENDER_FIRST_STREAM; i < INTEL_RENDER_PIXELS; ++i) {
+        sizes[i] = roundPages(commands);
+    }
+
     uint64_t address = 0x10000;
     uint64_t total = INTEL_RCS_QUEUE_BYTES;
     for (unsigned i = 0; i < INTEL_RENDER_PIXELS; ++i) {
@@ -31,7 +48,9 @@ static uint32_t planWorkspace(const struct IntelUploadBudget* budget, uint32_t b
         }
         maps[i] = (struct IntelRcsMapping){address, 0, (uint32_t)sizes[i], i == INTEL_RENDER_SYNC};
         address += sizes[i];
-        total += sizes[i];
+        if (i != INTEL_RENDER_VERTICES || !dma_vertices) {
+            total += sizes[i];
+        }
     }
 
     /* Splitting out the workspace during allocation can only remove pages.
@@ -42,11 +61,11 @@ static uint32_t planWorkspace(const struct IntelUploadBudget* budget, uint32_t b
     return *table_bytes && total < board_bytes ? (uint32_t)total : 0;
 }
 
-uint32_t sizeIntelRenderWorkspace(const struct IntelUploadBudget* budget, uint32_t board_bytes)
+uint32_t sizeIntelRenderWorkspace(const struct IntelUploadBudget* budget, uint32_t board_bytes, bool dma_vertices)
 {
     struct IntelRcsMapping maps[INTEL_RENDER_PIXELS + 2];
     uint32_t tables;
-    return planWorkspace(budget, board_bytes, maps, &tables);
+    return planWorkspace(budget, board_bytes, maps, &tables, dma_vertices);
 }
 
 static struct IntelRcsRegion subregion(const struct IntelRcsRegion* region, uint32_t at, uint32_t size)
@@ -55,7 +74,7 @@ static struct IntelRcsRegion subregion(const struct IntelRcsRegion* region, uint
 }
 
 bool arrangeIntelRenderWorkspace(struct IntelRenderWorkspace* result, const struct IntelUploadBudget* budget,
-    const struct IntelRcsRegion* owned, uintptr_t board_cpu, uint32_t board_ggtt,
+    const struct IntelRcsRegion* owned, const struct IntelRcsRegion* vertices, uintptr_t board_cpu, uint32_t board_ggtt,
     uint64_t board_physical, uint32_t board_bytes)
 {
     if (!result || !owned || !owned->cpu || (uintptr_t)owned->cpu < board_cpu ||
@@ -66,7 +85,7 @@ bool arrangeIntelRenderWorkspace(struct IntelRenderWorkspace* result, const stru
 
     struct IntelRenderWorkspace s = {0};
     uint32_t table_bytes;
-    uint32_t needed = planWorkspace(budget, board_bytes, s.maps, &table_bytes);
+    uint32_t needed = planWorkspace(budget, board_bytes, s.maps, &table_bytes, vertices != NULL);
     uint32_t start = (uintptr_t)owned->cpu - board_cpu;
     if (!needed || owned->bytes < needed || start != owned->ggtt - board_ggtt ||
         owned->physical < board_physical || start != owned->physical - board_physical ||
@@ -74,13 +93,24 @@ bool arrangeIntelRenderWorkspace(struct IntelRenderWorkspace* result, const stru
         return false;
     }
 
+    if (vertices && (!vertices->cpu || ((uintptr_t)vertices->cpu & 63) ||
+            !vertices->physical || (vertices->physical & (PAGE - 1)) ||
+            vertices->bytes != s.maps[INTEL_RENDER_VERTICES].bytes ||
+            vertices->physical > (UINT64_C(1) << 39) - vertices->bytes)) {
+        return false;
+    }
+
     s.control = subregion(owned, 0, INTEL_RCS_QUEUE_BYTES);
     s.tables = subregion(owned, s.control.bytes, table_bytes);
     uint32_t offset = s.control.bytes + table_bytes;
     for (unsigned i = 0; i < INTEL_RENDER_PIXELS; ++i) {
-        s.storage[i] = subregion(owned, offset, s.maps[i].bytes);
+        if (i == INTEL_RENDER_VERTICES && vertices) {
+            s.storage[i] = *vertices;
+        } else {
+            s.storage[i] = subregion(owned, offset, s.maps[i].bytes);
+            offset += s.maps[i].bytes;
+        }
         s.maps[i].physical = s.storage[i].physical;
-        offset += s.maps[i].bytes;
     }
     for (unsigned i = 0; i < s.aperture.count; ++i) {
         s.maps[INTEL_RENDER_PIXELS + i] = s.aperture.pixels[i];

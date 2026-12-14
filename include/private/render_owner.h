@@ -23,10 +23,10 @@ struct IntelRenderOwner {
     struct IntelRcsEngine engine;
     struct IntelUrbLimits limits;
     struct IntelDrawStreams streams;
-    struct IntelDrawStream frames[2];
-    struct IntelStreamDraw records[2][2];
-    struct IntelDrawHeap heaps[4];
-    struct IntelHeldResources held[4];
+    struct IntelDrawStream frames[INTEL_RENDER_STREAMS];
+    struct IntelStreamDraw records[INTEL_RENDER_STREAMS][INTEL_RENDER_DRAWS_PER_STREAM];
+    struct IntelDrawHeap heaps[INTEL_RENDER_DRAW_HEAPS];
+    struct IntelHeldResources held[INTEL_RENDER_DRAW_HEAPS];
     struct IntelRenderService service;
     struct SignalSemaphore lock;
     struct IntelGraphics* hardware;
@@ -35,7 +35,8 @@ struct IntelRenderOwner {
 };
 
 bool openIntelRenderOwner(struct IntelRenderOwner* owner, struct IntelGraphics* hardware,
-    const struct IntelScanout* fb, struct BoardInfo* board, const struct IntelUploadBudget* budget, unsigned polls);
+    const struct IntelScanout* fb, struct BoardInfo* board, const struct IntelUploadBudget* budget,
+    const struct IntelRcsRegion* vertices, unsigned polls);
 bool closeIntelRenderOwner(struct IntelRenderOwner* owner, unsigned polls);
 
 /* Typed card-owned resources; the accepted snapshot outlives client deletion.
@@ -45,6 +46,7 @@ bool closeIntelRenderOwner(struct IntelRenderOwner* owner, unsigned polls);
 struct IntelP96Program {
     struct IntelResourceGeneration generation;
     struct IntelLinkedColor linked;
+    uint32_t instruction_offset, instruction_bytes;
 };
 
 struct IntelP96Vertices {
