@@ -88,6 +88,10 @@ static BOOL findCard(struct BoardInfo* board asm("a0"), struct IntelBase* base a
 
     struct Library* PCIEBase = OpenLibrary("pcie.library", 2);
     if (!PCIEBase) {
+        PCIEBase = OpenLibrary("bcmpcie.library", 2);
+    }
+
+    if (!PCIEBase) {
         return FALSE;
     }
     struct IntelCard* card = AllocMem(sizeof(*card), MEMF_PUBLIC | MEMF_CLEAR);
