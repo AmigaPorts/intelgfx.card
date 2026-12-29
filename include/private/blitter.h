@@ -14,6 +14,7 @@ struct IntelBlitter {
     struct IntelRcsMapping mappings[3];
     struct IntelRcsRegion batch;
     struct IntelGraphics* hardware;
+    UWORD reset_stub[13];
 };
 
 enum IntelBltCopyResult {

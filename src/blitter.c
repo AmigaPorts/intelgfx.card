@@ -173,6 +173,47 @@ static void blitComplete(struct BoardInfo* board asm("a0"), struct RenderInfo* s
     }
 }
 
+// ColdReboot leaves the GPU running. Retire our queue while its mappings
+// are valid so the next driver sees an idle BCS. No timer or task waits.
+static void stopBlitter(struct IntelBlitter* blitter asm("a1"))
+{
+    struct ExecBase* SysBase = blitter->hardware->exec;
+
+    Disable();
+    closeIntelBcsEngine(&blitter->engine, POLLS);
+    Enable();
+}
+
+static void putAddress(UWORD* words, const void* address)
+{
+    words[0] = (ULONG)address >> 16;
+    words[1] = (ULONG)address;
+}
+
+// As in intelgigabit.device, pass the instance to the hook and jump to
+// the previous vector. P96 retains an initialized card until reboot.
+static void installResetHook(struct IntelBlitter* blitter)
+{
+    struct ExecBase* SysBase = blitter->hardware->exec;
+    UWORD* stub = blitter->reset_stub;
+
+    stub[0] = 0x48e7; // movem.l d0-d1/a0-a1,-(sp)
+    stub[1] = 0xc0c0;
+    stub[2] = 0x227c; // movea.l #blitter,a1
+    putAddress(stub + 3, blitter);
+    stub[5] = 0x4eb9; // jsr stopBlitter
+    putAddress(stub + 6, (const void*)stopBlitter);
+    stub[8] = 0x4cdf; // movem.l (sp)+,d0-d1/a0-a1
+    stub[9] = 0x0303;
+    stub[10] = 0x4ef9; // jmp previous ColdReboot
+
+    Disable();
+    APTR previous = SetFunction(&SysBase->LibNode, -726, (APTR)stub);
+    putAddress(stub + 11, previous);
+    CacheClearU();
+    Enable();
+}
+
 void installIntelBlitter(struct IntelBlitter* b, struct IntelGraphics* hardware,
     const struct IntelScanout* fb, struct BoardInfo* board)
 {
@@ -238,6 +279,7 @@ void installIntelBlitter(struct IntelBlitter* b, struct IntelGraphics* hardware,
         return;
     }
 
+    installResetHook(b);
     board->CardData[1] = (ULONG)b;
     board->FillRect = fillRect;
     board->BlitRect = blitRect;
