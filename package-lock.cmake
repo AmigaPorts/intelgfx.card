@@ -19,7 +19,7 @@ CPMDeclarePackage(devicetree.resource
 )
 # Emu68 pcie.library
 CPMDeclarePackage(pcie.library
-  GIT_TAG e325a48f98fe7bcb9018254059ee275082890f8b
+  GIT_TAG 4d04f1986b41fcc425b1566ea447dd90a817c58c
   GITHUB_REPOSITORY AmigaPorts/pcie.library
   EXCLUDE_FROM_ALL YES
 )

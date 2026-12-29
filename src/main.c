@@ -150,6 +150,14 @@ static APTR calculateMemory(struct BoardInfo* board asm("a0"), APTR memory asm("
     return pixelBytes(board, format) ? memory : NULL;
 }
 
+// The newer Picasso96 callback passes an additional word in D1.
+static APTR calculateMemoryWithD1(struct BoardInfo* board asm("a0"), APTR memory asm("a1"),
+    struct RenderInfo* render asm("d0"), UWORD extra asm("d1"), RGBFTYPE format asm("d7"))
+{
+    (void)extra;
+    return calculateMemory(board, memory, render, format);
+}
+
 static ULONG compatibleFormats(struct BoardInfo* board asm("a0"), RGBFTYPE format asm("d7"))
 {
     return pixelBytes(board, format) ? board->RGBFormats : 0;
@@ -365,7 +373,9 @@ static BOOL initCard(struct BoardInfo* board asm("a0"), const char** tooltypes a
     board->SetGC = setGeometry;
     board->SetPanning = setPanning;
     board->CalculateBytesPerRow = calculatePitch;
-    board->CalculateMemory = calculateMemory;
+    board->CalculateMemory = _Generic(board->CalculateMemory,
+        __typeof__(&calculateMemory): calculateMemory,
+        __typeof__(&calculateMemoryWithD1): calculateMemoryWithD1);
     board->GetCompatibleFormats = compatibleFormats;
     board->SetDisplay = setDisplay;
     board->ResolvePixelClock = resolveClock;
@@ -481,7 +491,7 @@ static APTR initLib(struct IntelBase* base asm("d0"), BPTR seglist asm("a0"), st
 {
     base->card.LibBase.lib_Revision = LIBRARY_REVISION;
     base->card.ExecBase = SysBase;
-    base->card.SegList = (APTR)seglist;
+    base->card.SegList = (__typeof__(base->card.SegList))seglist;
     base->card.Name = (APTR)board_name;
     base->boards.lh_Head = (APTR)&base->boards.lh_Tail;
     base->boards.lh_TailPred = (APTR)&base->boards.lh_Head;
