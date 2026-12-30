@@ -106,7 +106,8 @@ static enum IntelBltCopyResult completeBlit(struct IntelBlitter* blitter, bool s
 }
 
 enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct RenderInfo* src,
-    const struct RenderInfo* dst, WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, ULONG format)
+    const struct RenderInfo* dst, WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, ULONG format,
+    enum IntelBltSource source)
 {
     struct IntelBlitter* blitter = (APTR)board->CardData[1];
     struct IntelBltSurface from, to;
@@ -122,19 +123,21 @@ enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct R
     ObtainSemaphore(&board->BoardLock);
     bool submitted = submitIntelBcsCopy(&blitter->engine, COMMAND, &blitter->batch, &from, &to,
         rect, dx, dy, cpp, SCRATCH);
-    // Scale the first wait with the copy size. Later waits still double
-    // up to one millisecond if the blitter has more work to retire.
+
+    // A 32-bit render target can present more bytes per timer interval
+    // than a Workbench blit. Keep the existing backoff for longer waits.
+    unsigned step = source == INTEL_BLT_RENDER_TARGET && cpp == 4 ? 1024U * 1024 : 128U * 1024;
     unsigned bytes = rect.width * rect.height * cpp;
     ULONG delay = 1000;
-    if (bytes <= 128U * 1024) {
+    if (bytes <= step) {
         delay = 125;
-    } else if (bytes <= 256U * 1024) {
+    } else if (bytes <= 2 * step) {
         delay = 250;
-    } else if (bytes <= 384U * 1024) {
+    } else if (bytes <= 3 * step) {
         delay = 500;
     }
 
-    enum IntelBltCopyResult result = completeBlit(blitter, submitted, delay, bytes <= 32U * 1024);
+    enum IntelBltCopyResult result = completeBlit(blitter, submitted, delay, bytes <= step / 4);
     ReleaseSemaphore(&board->BoardLock);
     return result;
 }
@@ -144,7 +147,8 @@ static void blitRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     UBYTE mask asm("d6"), RGBFTYPE format asm("d7"))
 {
     if ((format == RGBFB_CLUT && mask != 255) ||
-        copyIntelBltRect(board, ri, ri, sx, sy, dx, dy, width, height, format) == INTEL_BLT_COPY_REJECTED) {
+        copyIntelBltRect(board, ri, ri, sx, sy, dx, dy, width, height, format, INTEL_BLT_BITMAP) ==
+            INTEL_BLT_COPY_REJECTED) {
         board->BlitRectDefault(board, ri, sx, sy, dx, dy, width, height, mask, format);
     }
 }
@@ -181,7 +185,8 @@ static void blitComplete(struct BoardInfo* board asm("a0"), struct RenderInfo* s
     WORD dy asm("d3"), WORD width asm("d4"), WORD height asm("d5"), UBYTE op asm("d6"), RGBFTYPE format asm("d7"))
 {
     if (op != 12 ||
-        copyIntelBltRect(board, src, dst, sx, sy, dx, dy, width, height, format) == INTEL_BLT_COPY_REJECTED) {
+        copyIntelBltRect(board, src, dst, sx, sy, dx, dy, width, height, format, INTEL_BLT_BITMAP) ==
+            INTEL_BLT_COPY_REJECTED) {
         board->BlitRectNoMaskCompleteDefault(board, src, dst, sx, sy, dx, dy, width, height, op, format);
     }
 }

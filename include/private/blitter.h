@@ -17,6 +17,11 @@ struct IntelBlitter {
     UWORD reset_stub[13];
 };
 
+enum IntelBltSource {
+    INTEL_BLT_BITMAP,
+    INTEL_BLT_RENDER_TARGET
+};
+
 enum IntelBltCopyResult {
     INTEL_BLT_COPY_REJECTED,
     INTEL_BLT_COPY_RETIRED,
@@ -24,7 +29,8 @@ enum IntelBltCopyResult {
 };
 
 enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct RenderInfo* src,
-    const struct RenderInfo* dst, WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, ULONG format);
+    const struct RenderInfo* dst, WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, ULONG format,
+    enum IntelBltSource source);
 
 void installIntelBlitter(struct IntelBlitter* blitter, struct IntelGraphics* hardware,
     const struct IntelScanout* scanout, struct BoardInfo* board);

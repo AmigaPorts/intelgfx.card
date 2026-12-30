@@ -944,7 +944,7 @@ static BOOL present(struct Intel3DContext* context, const struct RenderInfo* des
 #endif
     if (finish(context)) {
         return copyIntelBltRect(context->device->board, &context->surface, destination,
-            sx, sy, dx, dy, width, height, context->surface.RGBFormat) == INTEL_BLT_COPY_RETIRED;
+            sx, sy, dx, dy, width, height, context->surface.RGBFormat, INTEL_BLT_RENDER_TARGET) == INTEL_BLT_COPY_RETIRED;
     }
 
 #ifdef INTEL_GPU_DIAGNOSTICS
