@@ -146,16 +146,19 @@ static BOOL getShader(struct ExecBase* SysBase, struct IntelShaderCache* cache, 
             continue;
         }
 
-        UBYTE* binary = AllocVec(entry->binary_size, MEMF_ANY);
-        if (binary) {
+        if (output) {
+            UBYTE* binary = AllocVec(entry->binary_size, MEMF_ANY);
+            if (!binary) {
+                break;
+            }
             CopyMem(entry->data + key_size, binary, entry->binary_size);
             *output = binary;
             *size = entry->binary_size;
-            *link = entry->next;
-            entry->next = cache->first;
-            cache->first = entry;
-            found = TRUE;
         }
+        *link = entry->next;
+        entry->next = cache->first;
+        cache->first = entry;
+        found = TRUE;
         break;
     }
     ReleaseSemaphore(&cache->lock);
@@ -179,7 +182,9 @@ static void putShader(struct ExecBase* SysBase, struct IntelShaderCache* cache, 
     entry->key_size = key_size;
     entry->binary_size = binary_size;
     CopyMem((APTR)key, entry->data, key_size);
-    CopyMem((APTR)binary, entry->data + key_size, binary_size);
+    if (binary_size) {
+        CopyMem((APTR)binary, entry->data + key_size, binary_size);
+    }
 
     ObtainSemaphore(&cache->lock);
     while (cache->bytes > SHADER_CACHE_BYTES - bytes) {
@@ -430,9 +435,31 @@ LONG intelRTGValidate(struct RTGShaderContext* ctx, const struct RTG3DShaderSour
     if (!DOSBase) return RTG3D_UNSUPPORTED;
 
     char dir[28], stagePath[42], logPath[42], command[96];
-    struct CompilerFile tool;
+    struct CompilerFile files[2] = {0};
+    struct IntelShaderCache* cache = ctx->shader_cache;
+    UBYTE* key = NULL;
+    // Linked program keys begin with a nonzero GLSL version. CHECK uses only the compiler.
+    const ULONG header[] = {0, version, shader->stage};
+    ULONG key_size = sizeof(header) + shader->length;
     LONG rc;
-    if (!identifyFile(DOSBase, compiler_path, &tool) || !makeWorkDir(SysBase, DOSBase, dir)) {
+    if (!identifyFile(DOSBase, compiler_path, &files[0])) {
+        rc = compilerUnavailable(DOSBase);
+        goto done;
+    }
+
+    if (cache && key_size <= SHADER_CACHE_KEY_LIMIT) {
+        key = AllocVec(key_size, MEMF_ANY);
+        if (key) {
+            CopyMem((APTR)header, key, sizeof(header));
+            CopyMem((APTR)shader->source, key + sizeof(header), shader->length);
+            if (getShader(SysBase, cache, files, key, key_size, NULL, NULL)) {
+                rc = RTG3D_OK;
+                goto done;
+            }
+        }
+    }
+
+    if (!makeWorkDir(SysBase, DOSBase, dir)) {
         rc = compilerUnavailable(DOSBase);
         goto done;
     }
@@ -441,7 +468,7 @@ LONG intelRTGValidate(struct RTGShaderContext* ctx, const struct RTG3DShaderSour
     if (!source(DOSBase, stagePath, shader)) {
         rc = compilerUnavailable(DOSBase);
     } else {
-        char* p = text(command, compilerPath(ctx, DOSBase, &tool));
+        char* p = text(command, compilerPath(ctx, DOSBase, &files[0]));
         text(text(p, version == 100 ? " CHECK100 " : " CHECK300 "), stagePath);
         LONG status = runCompiler(DOSBase, command, logSize ? logPath : NULL);
         /* intelglslc CHECK returns 3 for allocation failure and 5 for a rejected stage. */
@@ -457,7 +484,13 @@ LONG intelRTGValidate(struct RTGShaderContext* ctx, const struct RTG3DShaderSour
                 while (used < logSize - 1) {
                     ULONG left = logSize - 1 - used;
                     LONG n = Read(f, log + used, left > 4096 ? 4096 : left);
-                    if (n <= 0) break;
+                    // A cache hit must never suppress warnings or a rejection.
+                    if (n == 0 && !used && rc == RTG3D_OK && key) {
+                        putShader(SysBase, cache, files, key, key_size, NULL, 0);
+                    }
+                    if (n <= 0) {
+                        break;
+                    }
                     used += n;
                 }
                 log[used] = 0;
@@ -469,6 +502,7 @@ LONG intelRTGValidate(struct RTGShaderContext* ctx, const struct RTG3DShaderSour
     DeleteFile((STRPTR)stagePath);
     DeleteFile((STRPTR)dir);
 done:
+    FreeVec(key);
     CloseLibrary((APTR)DOSBase);
     return rc;
 }

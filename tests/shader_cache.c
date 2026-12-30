@@ -58,6 +58,38 @@ int main(void)
     }
 
     ULONG used = cache.bytes;
+    char log[256];
+    if (intelRTGValidate(&ctx, &sources[0], 100, log, sizeof(log)) != RTG3D_OK ||
+        log[0] || cache.bytes <= used) {
+        goto done;
+    }
+
+    // A hit in a fresh context needs no staged compiler and clears the caller's log.
+    intelRTGReleaseCompiler(&ctx);
+    used = cache.bytes;
+    log[0] = '!';
+    if (intelRTGValidate(&ctx, &sources[0], 100, log, sizeof(log)) != RTG3D_OK ||
+        log[0] || ctx.compiler || cache.bytes != used) {
+        goto done;
+    }
+
+    struct RTG3DShaderSource invalid = sources[0];
+    invalid.stage = RTG3D_FRAGMENT_SHADER;
+    if (intelRTGValidate(&ctx, &invalid, 100, log, sizeof(log)) != RTG3D_INVALID ||
+        !log[0] || cache.bytes != used) {
+        goto done;
+    }
+    char broken[sizeof(vertex)];
+    memcpy(broken, vertex, sizeof(vertex));
+    broken[0] = '@';
+    invalid = sources[0];
+    invalid.source = broken;
+    if (intelRTGValidate(&ctx, &invalid, 100, log, sizeof(log)) != RTG3D_INVALID ||
+        !log[0] || cache.bytes != used) {
+        goto done;
+    }
+    puts("stage validation hit, wrong stage and changed source passed");
+
     UBYTE first = cold[0];
     cold[0] ^= 0xff;
     struct RTG3DShaderSource swap = sources[0];
