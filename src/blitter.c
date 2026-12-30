@@ -42,7 +42,7 @@ static bool surface(struct BoardInfo* board, const struct RenderInfo* ri, unsign
     return true;
 }
 
-static enum IntelBltCopyResult completeBlit(struct IntelBlitter* blitter, bool submitted, ULONG delay)
+static enum IntelBltCopyResult completeBlit(struct IntelBlitter* blitter, bool submitted, ULONG delay, bool small)
 {
     struct ExecBase* SysBase = blitter->hardware->exec;
     enum IntelBltCopyResult result = INTEL_BLT_COPY_REJECTED;
@@ -50,7 +50,9 @@ static enum IntelBltCopyResult completeBlit(struct IntelBlitter* blitter, bool s
     // Direct-access bitmap owners may immediately read or reuse these pixels.
     // Wait for the final cache flush and context retirement. After submission
     // an overlapping move cannot safely be repeated through the default vector.
-    if (submitted && pollIntelBcsQueue(&blitter->queue, &blitter->regs, 32)) {
+    // For small transfers the timer setup and wakeup can cost more than
+    // the blit. Extend only the initial poll, then use the usual backoff.
+    if (submitted && pollIntelBcsQueue(&blitter->queue, &blitter->regs, small ? 512 : 32)) {
         result = INTEL_BLT_COPY_RETIRED;
     } else if (submitted) {
         struct IntelGraphics* card = blitter->hardware;
@@ -132,7 +134,7 @@ enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct R
         delay = 500;
     }
 
-    enum IntelBltCopyResult result = completeBlit(blitter, submitted, delay);
+    enum IntelBltCopyResult result = completeBlit(blitter, submitted, delay, bytes <= 32U * 1024);
     ReleaseSemaphore(&board->BoardLock);
     return result;
 }
@@ -165,7 +167,7 @@ static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
         ObtainSemaphore(&board->BoardLock);
         bool submitted = submitIntelBcsFill(&blitter->engine, COMMAND, &blitter->batch, &to, rect, cpp, color);
         // A solid fill has no source or staging pass. Check it sooner.
-        result = completeBlit(blitter, submitted, 125);
+        result = completeBlit(blitter, submitted, 125, rect.width * rect.height * cpp <= 64U * 1024);
         ReleaseSemaphore(&board->BoardLock);
     }
 
