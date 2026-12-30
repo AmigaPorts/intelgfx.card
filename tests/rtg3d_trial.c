@@ -80,16 +80,25 @@ static int exercise(struct BitMap* bitmap, ULONG mode, ULONG row)
     };
 
     CHECK(memory);
-    CHECK(IntelTrialRegistration(RTG3DBase, memory, 1) == RTG3D_OK);
-    registered = TRUE;
-    CHECK(RTG3DOpen(&open, &binding) == RTG3D_OK);
-    CHECK(IntelTrialRegistration(RTG3DBase, memory, 0) == RTG3D_BUSY);
+    // The installed card registers at startup. A separate trial registry
+    // still needs its own registration for the lifetime of this test.
+    LONG status = RTG3DOpen(&open, &binding);
+    if (status == RTG3D_NO_PROVIDER) {
+        CHECK(IntelTrialRegistration(RTG3DBase, memory, 1) == RTG3D_OK);
+        registered = TRUE;
+        status = RTG3DOpen(&open, &binding);
+    }
+
+    CHECK(status == RTG3D_OK);
+    if (registered) {
+        CHECK(IntelTrialRegistration(RTG3DBase, memory, 0) == RTG3D_BUSY);
+    }
     CHECK(probeBitmap(bitmap, row, TRUE));
 
     const struct RTG3DOperations* ops = binding.operations;
     struct RTG3DCaps caps = {.size = sizeof(caps)};
     CHECK(ops->getCaps(binding.context, &caps) == RTG3D_OK);
-    CHECK(caps.maxImageWidth == WIDTH && caps.maxImageHeight == HEIGHT);
+    CHECK(caps.maxImageWidth >= WIDTH && caps.maxImageHeight >= HEIGHT);
 
     RTG3DFence renderFence = 0, presentFence = 0;
     clears[1].data.clear.rect.height = HEIGHT;
@@ -117,20 +126,41 @@ cleanup:
     return result;
 }
 
+static ULONG findIntelMode(void)
+{
+    ULONG mode = INVALID_ID;
+    while ((mode = NextDisplayInfo(mode)) != (ULONG)INVALID_ID) {
+        if (!p96GetModeIDAttr(mode, P96IDA_ISP96) || ModeNotAvailable(mode)) {
+            continue;
+        }
+
+        const char* board = (APTR)p96GetModeIDAttr(mode, P96IDA_BOARDNAME);
+        if (board && !strcmp(board, "UHD620") && p96GetModeIDAttr(mode, P96IDA_DEPTH) == 32) {
+            break;
+        }
+    }
+    return mode;
+}
+
 int main(int argc, char** argv)
 {
-    if (argc != 2) {
+    if (argc > 2) {
         return 20;
     }
 
     P96Base = OpenLibrary("Picasso96API.library", 2);
     IntelGfxBase = OpenLibrary("intelgfx.card", 1);
-    RTG3DBase = OpenLibrary(argv[1], 1);
+    RTG3DBase = OpenLibrary(argc == 2 ? argv[1] : "rtg3d.library", 1);
     struct Screen* wb = P96Base ? LockPubScreen(NULL) : NULL;
     int result = 20;
 
     if (wb && IntelGfxBase && RTG3DBase) {
-        ULONG mode = GetVPModeID(&wb->ViewPort);
+        ULONG mode = findIntelMode();
+        if (mode == (ULONG)INVALID_ID) {
+            puts("No available 32-bit Intel screen mode.");
+            goto cleanup;
+        }
+
         ULONG row = p96GetModeIDAttr(mode, P96IDA_HEIGHT);
         struct TagItem args[] = {
             {P96SA_DisplayID, mode}, {P96SA_Width, p96GetModeIDAttr(mode, P96IDA_WIDTH)},
@@ -153,11 +183,11 @@ int main(int argc, char** argv)
         puts("Could not open the trial card, registry or Picasso96 screen.");
     }
 
+cleanup:
     if (wb) {
         UnlockPubScreen(NULL, wb);
     }
     if (RTG3DBase) {
-        RemLibrary(RTG3DBase);
         CloseLibrary(RTG3DBase);
     }
     if (IntelGfxBase) {
