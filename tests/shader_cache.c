@@ -56,8 +56,15 @@ int main(void)
     struct RTG3DShaderSource swap = sources[0];
     sources[0] = sources[1];
     sources[1] = swap;
-    if (!compile(&cache, &program, "same sources in reverse order", &warm, &warm_size) ||
-        cache.bytes != used || warm_size != size || warm[0] != first || memcmp(cold + 1, warm + 1, size - 1)) {
+    // Keep an extra lock open so the file system cannot reuse the previous lock.
+    BPTR held = Lock("LIBS:intelgfx/intelglslc", ACCESS_READ);
+    if (!held) {
+        goto done;
+    }
+    BOOL hit = compile(&cache, &program, "same sources in reverse order", &warm, &warm_size);
+    UnLock(held);
+    if (!hit || cache.bytes != used || warm_size != size || warm[0] != first ||
+        memcmp(cold + 1, warm + 1, size - 1)) {
         goto done;
     }
     binding.location = 4;

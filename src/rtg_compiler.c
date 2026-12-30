@@ -51,8 +51,11 @@ static BOOL identifyFile(struct DosLibrary* DOSBase, const char* path, struct Co
     struct FileInfoBlock info __attribute__((aligned(4)));
     BOOL found = Examine(lock, &info) && info.fib_DirEntryType < 0;
     if (found) {
-        stamp->volume = ((const struct FileLock*)BADDR(lock))->fl_Volume;
-        stamp->key = info.fib_DiskKey;
+        // fib_DiskKey can vary between shared locks of the same file.
+        // Use the file key on its volume, alongside the size and datestamp.
+        const struct FileLock* file = (const struct FileLock*)BADDR(lock);
+        stamp->volume = file->fl_Volume;
+        stamp->key = file->fl_Key;
         stamp->length = info.fib_Size;
         stamp->days = info.fib_Date.ds_Days;
         stamp->minute = info.fib_Date.ds_Minute;
