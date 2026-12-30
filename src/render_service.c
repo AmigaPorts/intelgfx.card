@@ -22,6 +22,7 @@ static void renderServiceTask(void)
         s->work_signal = 1UL << work;
         s->active = true;
         Signal(s->waiter, s->reply_signal);
+        ULONG delay = 250;
         while (!s->stop) {
             Wait(s->work_signal | timer_signal);
             if (armed && CheckIO(&timer->tr_node)) {
@@ -33,16 +34,24 @@ static void renderServiceTask(void)
             }
 
             bool pending = s->advance(s->owner);
-            if (pending && !armed) {
+            if (!pending) {
+                delay = 250;
+                if (armed) {
+                    AbortIO(&timer->tr_node);
+                    WaitIO(&timer->tr_node);
+                    armed = false;
+                }
+            } else if (!armed) {
+                // Short batches can retire well before a millisecond.
+                // Back off while the queue stays busy.
                 timer->tr_node.io_Command = TR_ADDREQUEST;
                 timer->tr_time.tv_secs = 0;
-                timer->tr_time.tv_micro = 1000;
+                timer->tr_time.tv_micro = delay;
                 SendIO(&timer->tr_node);
                 armed = true;
-            } else if (!pending && armed) {
-                AbortIO(&timer->tr_node);
-                WaitIO(&timer->tr_node);
-                armed = false;
+                if (delay < 1000) {
+                    delay *= 2;
+                }
             }
         }
         if (armed) {
