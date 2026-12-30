@@ -120,8 +120,11 @@ enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct R
     ObtainSemaphore(&board->BoardLock);
     bool submitted = submitIntelBcsCopy(&blitter->engine, COMMAND, &blitter->batch, &from, &to,
         rect, dx, dy, cpp, SCRATCH);
-    // Copies can need two transfers and a cache flush for overlapping views.
-    enum IntelBltCopyResult result = completeBlit(blitter, submitted, 1000);
+    // Small copies can retire well before a millisecond. Use the same
+    // initial timer interval as fills and keep backing off until retirement.
+    unsigned bytes = rect.width * rect.height * cpp;
+    ULONG delay = bytes <= 128U * 1024 ? 125 : 1000;
+    enum IntelBltCopyResult result = completeBlit(blitter, submitted, delay);
     ReleaseSemaphore(&board->BoardLock);
     return result;
 }
