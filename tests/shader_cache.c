@@ -15,15 +15,15 @@ static LONG tick(const struct DateStamp* date)
     return date->ds_Minute * 60 * TICKS_PER_SECOND + date->ds_Tick;
 }
 
-static BOOL compile(struct IntelShaderCache* cache, const struct RTG3DProgramInfo* program,
+static BOOL compile(struct RTGShaderContext* ctx, const struct RTG3DProgramInfo* program,
     const char* label, UBYTE** binary, ULONG* size)
 {
     struct DateStamp start, finish;
     DateStamp(&start);
-    LONG status = intelRTGCompile(SysBase, cache, program, binary, size);
+    LONG status = intelRTGCompile(ctx, program, binary, size);
     DateStamp(&finish);
     printf("%s: rc=%ld, bytes=%lu, ticks=%ld, cache=%lu\n", label, (long)status,
-        (unsigned long)*size, (long)(tick(&finish) - tick(&start)), (unsigned long)cache->bytes);
+        (unsigned long)*size, (long)(tick(&finish) - tick(&start)), (unsigned long)ctx->shader_cache->bytes);
     return status == RTG3D_OK;
 }
 
@@ -31,6 +31,7 @@ int main(void)
 {
     struct IntelShaderCache cache = {0};
     InitSemaphore(&cache.lock);
+    struct RTGShaderContext ctx = {.exec = SysBase, .shader_cache = &cache};
 
     struct RTG3DShaderSource sources[] = {
         {.stage = RTG3D_VERTEX_SHADER, .source = vertex, .length = sizeof(vertex) - 1},
@@ -47,9 +48,15 @@ int main(void)
     UBYTE* warm = NULL;
     UBYTE* variant = NULL;
     ULONG size = 0, warm_size = 0, variant_size = 0;
-    if (!compile(&cache, &program, "cold shader", &cold, &size) || !cache.bytes) {
+    if (!compile(&ctx, &program, "cold shader", &cold, &size) || !cache.bytes) {
         goto done;
     }
+    struct IntelCompilerImage* image = ctx.compiler;
+    if (intelRTGValidate(&ctx, &sources[0], 100, NULL, 0) != RTG3D_OK ||
+        (image && ctx.compiler != image)) {
+        goto done;
+    }
+
     ULONG used = cache.bytes;
     UBYTE first = cold[0];
     cold[0] ^= 0xff;
@@ -61,14 +68,14 @@ int main(void)
     if (!held) {
         goto done;
     }
-    BOOL hit = compile(&cache, &program, "same sources in reverse order", &warm, &warm_size);
+    BOOL hit = compile(&ctx, &program, "same sources in reverse order", &warm, &warm_size);
     UnLock(held);
     if (!hit || cache.bytes != used || warm_size != size || warm[0] != first ||
         memcmp(cold + 1, warm + 1, size - 1)) {
         goto done;
     }
     binding.location = 4;
-    if (!compile(&cache, &program, "different attribute location", &variant, &variant_size) ||
+    if (!compile(&ctx, &program, "different attribute location", &variant, &variant_size) ||
         cache.bytes <= used || (variant_size == warm_size && !memcmp(variant, warm, warm_size))) {
         goto done;
     }
@@ -79,7 +86,7 @@ int main(void)
     DateStamp(&date);
     --date.ds_Days;
     if (!SetFileDate("LIBS:intelgfx/kbl.json", &date) ||
-        !compile(&cache, &program, "compiler configuration touched", &variant, &variant_size) || cache.bytes <= used) {
+        !compile(&ctx, &program, "compiler configuration touched", &variant, &variant_size) || cache.bytes <= used) {
         goto done;
     }
     result = RETURN_OK;
@@ -88,7 +95,8 @@ done:
     FreeVec(variant);
     FreeVec(warm);
     FreeVec(cold);
+    intelRTGReleaseCompiler(&ctx);
     clearIntelShaderCache(SysBase, &cache);
     printf("cache release: %lu bytes retained\n", (unsigned long)cache.bytes);
-    return cache.first || cache.bytes ? RETURN_ERROR : result;
+    return ctx.compiler || cache.first || cache.bytes ? RETURN_ERROR : result;
 }

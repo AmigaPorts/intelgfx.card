@@ -11,7 +11,9 @@
 
 enum {
     SHADER_CACHE_BYTES = 8 * 1024 * 1024,
-    SHADER_CACHE_KEY_LIMIT = 256 * 1024
+    SHADER_CACHE_KEY_LIMIT = 256 * 1024,
+    COMPILER_STACK = 4UL << 20,
+    COPY_BLOCK = 128 * 1024
 };
 
 static const char compiler_path[] = "LIBS:intelgfx/intelglslc";
@@ -19,7 +21,15 @@ static const char compiler_config[] = "LIBS:intelgfx/kbl.json";
 
 struct CompilerFile {
     BPTR volume;
-    LONG key, length, days, minute, tick;
+    LONG key, length, days, minute, tick, protection;
+};
+
+struct IntelCompilerImage {
+    struct CompilerFile source;
+    struct DosLibrary* dos;
+    BPTR lock;
+    char directory[24];
+    char path[40];
 };
 
 struct IntelShaderCacheEntry {
@@ -60,6 +70,7 @@ static BOOL identifyFile(struct DosLibrary* DOSBase, const char* path, struct Co
         stamp->days = info.fib_Date.ds_Days;
         stamp->minute = info.fib_Date.ds_Minute;
         stamp->tick = info.fib_Date.ds_Tick;
+        stamp->protection = info.fib_Protection & (FIBF_EXECUTE | FIBF_SCRIPT);
     }
     UnLock(lock);
     return found;
@@ -256,11 +267,139 @@ static BOOL makeWorkDir(struct ExecBase* SysBase, struct DosLibrary* DOSBase, ch
     return TRUE;
 }
 
+static BOOL sameImage(struct DosLibrary* DOSBase, const struct IntelCompilerImage* image)
+{
+    BPTR lock = Lock((STRPTR)image->path, ACCESS_READ);
+    if (!lock) {
+        return FALSE;
+    }
+
+    BOOL same = SameLock(lock, image->lock) == LOCK_SAME;
+    UnLock(lock);
+    return same;
+}
+
+void intelRTGReleaseCompiler(struct RTGShaderContext* ctx)
+{
+    struct IntelCompilerImage* image = ctx->compiler;
+    if (!image) {
+        return;
+    }
+
+    struct ExecBase* SysBase = ctx->exec;
+    struct DosLibrary* DOSBase = image->dos;
+    BOOL owned = sameImage(DOSBase, image);
+    ctx->compiler = NULL;
+    UnLock(image->lock);
+    if (owned) {
+        DeleteFile((STRPTR)image->path);
+        DeleteFile((STRPTR)image->directory);
+    }
+    CloseLibrary((APTR)DOSBase);
+    FreeVec(image);
+}
+
+static BOOL copyCompiler(struct ExecBase* SysBase, struct DosLibrary* DOSBase,
+    const char* path, LONG length)
+{
+    UBYTE* buffer = AllocVec(COPY_BLOCK, MEMF_PUBLIC);
+    if (!buffer) {
+        return FALSE;
+    }
+
+    BPTR input = Open((STRPTR)compiler_path, MODE_OLDFILE);
+    BPTR output = input ? Open((STRPTR)path, MODE_NEWFILE) : 0;
+    BOOL ok = FALSE;
+    if (output) {
+        while (length > 0) {
+            LONG bytes = Read(input, buffer, length < COPY_BLOCK ? length : COPY_BLOCK);
+            if (bytes <= 0 || Write(output, buffer, bytes) != bytes) {
+                break;
+            }
+            length -= bytes;
+        }
+        ok = Close(output) && !length;
+    }
+    if (input) {
+        Close(input);
+    }
+    FreeVec(buffer);
+    return ok;
+}
+
+// Each CLI invocation needs fresh writable segments. Keep the executable
+// file in RAM for this context, never a previously executed segment list.
+static const char* compilerPath(struct RTGShaderContext* ctx, struct DosLibrary* DOSBase,
+    const struct CompilerFile* tool)
+{
+    struct ExecBase* SysBase = ctx->exec;
+    struct IntelCompilerImage* image = ctx->compiler;
+    if (image && sameBytes(tool, &image->source, sizeof(*tool)) && sameImage(DOSBase, image)) {
+        return image->path;
+    }
+    intelRTGReleaseCompiler(ctx);
+
+    // Leave room for both the file and LoadSeg's copy plus the compiler stack.
+    ULONG available = AvailMem(MEMF_PUBLIC);
+    if (tool->length <= 0 || tool->protection ||
+        available <= COMPILER_STACK || (ULONG)tool->length > (available - COMPILER_STACK) / 2) {
+        return compiler_path;
+    }
+
+    BPTR ram = Lock("RAM:", ACCESS_READ);
+    if (!ram) {
+        return compiler_path;
+    }
+    BOOL inRam = ((const struct FileLock*)BADDR(ram))->fl_Volume == tool->volume;
+    UnLock(ram);
+    if (inRam) {
+        return compiler_path;
+    }
+
+    image = AllocVec(sizeof(*image), MEMF_PUBLIC | MEMF_CLEAR);
+    if (!image) {
+        return compiler_path;
+    }
+    hex(text(image->directory, "RAM:IntelGL-"), (ULONG)ctx);
+    text(text(image->path, image->directory), "/intelglslc");
+    BPTR directory = CreateDir((STRPTR)image->directory);
+    if (!directory) {
+        FreeVec(image);
+        return compiler_path;
+    }
+    UnLock(directory);
+
+    struct CompilerFile after;
+    if (!copyCompiler(SysBase, DOSBase, image->path, tool->length) ||
+        !identifyFile(DOSBase, compiler_path, &after) || !sameBytes(tool, &after, sizeof(after))) {
+        goto failed;
+    }
+
+    image->lock = Lock((STRPTR)image->path, ACCESS_READ);
+    if (!image->lock) {
+        goto failed;
+    }
+    image->dos = (APTR)OpenLibrary("dos.library", 37);
+    if (!image->dos) {
+        UnLock(image->lock);
+        goto failed;
+    }
+    image->source = *tool;
+    ctx->compiler = image;
+    return image->path;
+
+failed:
+    DeleteFile((STRPTR)image->path);
+    DeleteFile((STRPTR)image->directory);
+    FreeVec(image);
+    return compiler_path;
+}
+
 static LONG runCompiler(struct DosLibrary* DOSBase, const char* command, const char* logPath)
 {
     BPTR in = Open("NIL:", MODE_OLDFILE);
     BPTR out = Open((STRPTR)(logPath ? logPath : "NIL:"), MODE_NEWFILE);
-    struct TagItem tags[] = {{SYS_Input, in}, {SYS_Output, out}, {NP_StackSize, 4UL << 20},
+    struct TagItem tags[] = {{SYS_Input, in}, {SYS_Output, out}, {NP_StackSize, COMPILER_STACK},
         {NP_WindowPtr, (ULONG)-1}, {TAG_DONE, 0}};
     LONG rc = in && out ? SystemTagList((STRPTR)command, tags) : -1;
     LONG error = IoErr();
@@ -275,17 +414,18 @@ static LONG compilerUnavailable(struct DosLibrary* DOSBase)
     return IoErr() == ERROR_NO_FREE_STORE ? RTG3D_NO_MEMORY : RTG3D_UNSUPPORTED;
 }
 
-LONG intelRTGValidate(struct ExecBase* SysBase, const struct RTG3DShaderSource* shader,
+LONG intelRTGValidate(struct RTGShaderContext* ctx, const struct RTG3DShaderSource* shader,
     ULONG version, char* log, ULONG logSize)
 {
     if (logSize && !log) return RTG3D_INVALID;
     if (logSize) log[0] = 0;
-    if (!SysBase || !shader || !shader->source || !shader->length || shader->length > 0x7fffffffUL)
+    if (!ctx || !ctx->exec || !shader || !shader->source || !shader->length || shader->length > 0x7fffffffUL)
         return RTG3D_INVALID;
     if ((version != 100 && version != 300) ||
         (shader->stage != RTG3D_VERTEX_SHADER && shader->stage != RTG3D_FRAGMENT_SHADER))
         return RTG3D_UNSUPPORTED;
 
+    struct ExecBase* SysBase = ctx->exec;
     struct DosLibrary* DOSBase = (APTR)OpenLibrary("dos.library", 37);
     if (!DOSBase) return RTG3D_UNSUPPORTED;
 
@@ -301,7 +441,7 @@ LONG intelRTGValidate(struct ExecBase* SysBase, const struct RTG3DShaderSource* 
     if (!source(DOSBase, stagePath, shader)) {
         rc = compilerUnavailable(DOSBase);
     } else {
-        char* p = text(command, compiler_path);
+        char* p = text(command, compilerPath(ctx, DOSBase, &tool));
         text(text(p, version == 100 ? " CHECK100 " : " CHECK300 "), stagePath);
         LONG status = runCompiler(DOSBase, command, logSize ? logPath : NULL);
         /* intelglslc CHECK returns 3 for allocation failure and 5 for a rejected stage. */
@@ -333,7 +473,7 @@ done:
     return rc;
 }
 
-LONG intelRTGCompile(struct ExecBase* SysBase, struct IntelShaderCache* cache,
+LONG intelRTGCompile(struct RTGShaderContext* ctx,
     const struct RTG3DProgramInfo* info, UBYTE** output, ULONG* size)
 {
     if (!info || info->size < offsetof(struct RTG3DProgramInfo, attribBindingCount) || !output || !size ||
@@ -349,14 +489,16 @@ LONG intelRTGCompile(struct ExecBase* SysBase, struct IntelShaderCache* cache,
         if (stages[stage] || !s->source || !s->length || s->length > 0x7fffffffUL) return RTG3D_INVALID;
         stages[stage] = s;
     }
+    struct ExecBase* SysBase = ctx->exec;
+    struct IntelShaderCache* cache = ctx->shader_cache;
     struct DosLibrary *DOSBase = (APTR)OpenLibrary("dos.library",37);
     if (!DOSBase) return RTG3D_UNSUPPORTED;
 
     struct CompilerFile files[2];
     ULONG key_size = 0;
     UBYTE* key = NULL;
-    if (cache && identifyFile(DOSBase, compiler_path, &files[0]) &&
-        identifyFile(DOSBase, compiler_config, &files[1])) {
+    BOOL haveTool = identifyFile(DOSBase, compiler_path, &files[0]);
+    if (cache && haveTool && identifyFile(DOSBase, compiler_config, &files[1])) {
         key = makeKey(SysBase, info, stages, count, &key_size);
         if (key && getShader(SysBase, cache, files, key, key_size, output, size)) {
             FreeVec(key);
@@ -378,7 +520,7 @@ LONG intelRTGCompile(struct ExecBase* SysBase, struct IntelShaderCache* cache,
     LONG rc = RTG3D_INVALID;
     if (ok) {
         char command[256];
-        char* p = text(command, compiler_path);
+        char* p = text(command, haveTool ? compilerPath(ctx, DOSBase, &files[0]) : compiler_path);
         p = text(text(p, info->glslVersion == 100 ? " ES100 " : " ES300 "), compiler_config);
         for (unsigned i=0; i<4; ++i) p = text(text(p," "),paths[i]);
         ok = runCompiler(DOSBase, command, NULL) == RETURN_OK;

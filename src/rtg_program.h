@@ -10,6 +10,7 @@ struct IntelShaderCache;
 struct RTGShaderContext {
     struct ExecBase *exec;
     struct IntelShaderCache *shader_cache;
+    struct IntelCompilerImage* compiler;
     struct Intel3DContext *native;
     const struct Intel3DInterface *api;
     UWORD width, height;
@@ -33,8 +34,9 @@ LONG intelRTGColorTarget(struct RTGShaderContext* ctx, const struct RTG3DTarget*
 void intelRTGMarkColor(struct RTGShaderContext* ctx, const struct RTG3DTarget* target);
 LONG intelRTGQueueDraw(struct RTGShaderContext *ctx, const struct RTG3DDraw *draw, uint64_t *ticket);
 VOID intelRTGReleaseResources(struct RTGShaderContext *ctx);
-LONG intelRTGValidate(struct ExecBase* SysBase, const struct RTG3DShaderSource* shader,
+void intelRTGReleaseCompiler(struct RTGShaderContext* ctx);
+LONG intelRTGValidate(struct RTGShaderContext* ctx, const struct RTG3DShaderSource* shader,
     ULONG version, char* log, ULONG logSize);
-LONG intelRTGCompile(struct ExecBase* SysBase, struct IntelShaderCache* cache,
+LONG intelRTGCompile(struct RTGShaderContext* ctx,
     const struct RTG3DProgramInfo* info, UBYTE** output, ULONG* size);
 void clearIntelShaderCache(struct ExecBase* SysBase, struct IntelShaderCache* cache);

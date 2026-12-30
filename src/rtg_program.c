@@ -70,7 +70,7 @@ LONG intelRTGCreateProgram(struct RTGShaderContext *ctx, const struct RTG3DProgr
     struct RTGProgram *p = AllocVec(sizeof(*p), MEMF_ANY | MEMF_CLEAR);
     if (!p) return RTG3D_NO_MEMORY;
     ULONG bytes = 0;
-    LONG rc = intelRTGCompile(SysBase, ctx->shader_cache, info, &p->binary, &bytes);
+    LONG rc = intelRTGCompile(ctx, info, &p->binary, &bytes);
     if (rc != RTG3D_OK) goto fail;
 
     rc = RTG3D_INVALID;
@@ -453,6 +453,7 @@ LONG intelRTGQueueDraw(struct RTGShaderContext *ctx, const struct RTG3DDraw *dra
 
 VOID intelRTGReleaseResources(struct RTGShaderContext *ctx)
 {
+    intelRTGReleaseCompiler(ctx);
     invalidateIntelGeometry(ctx->exec, ctx->api, ctx->native, &ctx->geometry, 0);
     while (ctx->buffers) intelRTGDeleteBuffer(ctx, ctx->buffers->handle);
     while (ctx->programs) intelRTGDeleteProgram(ctx, ctx->programs->handle);

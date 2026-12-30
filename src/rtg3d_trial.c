@@ -399,7 +399,7 @@ static LONG validateTrial(APTR context, const struct RTG3DShaderSource* shader, 
     char* log, ULONG logSize)
 {
     struct TrialContext* state = context;
-    return state ? intelRTGValidate(state->shader.exec, shader, version, log, logSize) : RTG3D_INVALID;
+    return state ? intelRTGValidate(&state->shader, shader, version, log, logSize) : RTG3D_INVALID;
 }
 
 static const struct RTG3DShaderOperations ops = {
