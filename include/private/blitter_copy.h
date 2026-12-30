@@ -23,11 +23,12 @@ size_t encodeIntelBcsCopy(const struct IntelRcsMapping* mappings, unsigned count
     struct IntelBltRect rect, unsigned dst_x, unsigned dst_y, unsigned bytes_per_pixel,
     unsigned scratch_mapping, uint32_t* words, size_t capacity);
 
-/* Solid pattern copy to a linear destination. Color is in the pixel's native
- * little-endian numeric representation, before command-stream conversion. */
-size_t encodeIntelBcsFill(const struct IntelRcsMapping* mappings, unsigned count,
+/* XY_COLOR_BLT on a linear destination. A fill takes the native little-endian
+ * pixel value. Inversion ignores color and preserves alpha at 32 bpp. */
+enum IntelBltColorOp { INTEL_BLT_FILL, INTEL_BLT_INVERT };
+size_t encodeIntelBcsColor(const struct IntelRcsMapping* mappings, unsigned count,
     const struct IntelBltSurface* dst, struct IntelBltRect rect, unsigned bytes_per_pixel,
-    uint32_t color, uint32_t* words, size_t capacity);
+    enum IntelBltColorOp op, uint32_t color, uint32_t* words, size_t capacity);
 
 /* Append to a trusted BCS ring after MI_BATCH_BUFFER_START returns. The
  * owner's GGTT-mapped completion slot stays pinned through context retirement.
@@ -53,6 +54,6 @@ bool releaseIntelBcsQueue(struct IntelRcsQueue* queue);
 bool submitIntelBcsCopy(struct IntelRcsEngine* engine, unsigned batch_mapping,
     const struct IntelRcsRegion* upload, const struct IntelBltSurface* src, const struct IntelBltSurface* dst,
     struct IntelBltRect rect, unsigned x, unsigned y, unsigned cpp, unsigned scratch_mapping);
-bool submitIntelBcsFill(struct IntelRcsEngine* engine, unsigned batch_mapping,
+bool submitIntelBcsColor(struct IntelRcsEngine* engine, unsigned batch_mapping,
     const struct IntelRcsRegion* upload, const struct IntelBltSurface* dst,
-    struct IntelBltRect rect, unsigned cpp, uint32_t color);
+    struct IntelBltRect rect, unsigned cpp, enum IntelBltColorOp op, uint32_t color);

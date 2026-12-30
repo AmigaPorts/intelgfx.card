@@ -172,43 +172,61 @@ static int exerciseFill(struct Screen* screen, unsigned cpp, unsigned first_row,
     CopyMem((UBYTE*)ri.Memory + first_row * ri.BytesPerRow + (WIDTH + 1) * cpp, color, cpp);
     p96UnlockBitMap(bitmap, lock);
 
-    ULONG old, completed;
-    if (!sequence(&old)) {
-        return 20;
-    }
-    RectFill(&rp, 13, first_row + 17, WIDTH - 14, first_row + HEIGHT - 18);
-    WaitBlit();
-    lock = p96LockBitMap(bitmap, (UBYTE*)&ri, sizeof(ri));
-    if (!lock) {
-        return 20;
-    }
+    // Invert across the edge of the fill, then restore it. Check the
+    // original alpha byte and the guard pixels after each submission.
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        ULONG old, completed;
+        if (!sequence(&old)) {
+            return 20;
+        }
 
-    int result = 0;
-    pixels = (UBYTE*)ri.Memory + first_row * ri.BytesPerRow;
-    for (unsigned y = 0; y < HEIGHT && !result; ++y) {
-        CopyMem(pixels + y * ri.BytesPerRow, bytes, line_bytes);
-        for (unsigned i = 0; i < line_bytes; ++i) {
-            unsigned x = i / cpp;
-            UBYTE expected = sample(i, y);
-            if ((x >= 13 && x <= WIDTH - 14 && y >= 17 && y <= HEIGHT - 18) ||
-                (x == WIDTH + 1 && y == 0)) {
-                expected = color[i % cpp];
-            }
-            if (bytes[i] != expected) {
-                printf("Fill mismatch at row %u byte %u, pen %u\n", y, i, pen);
-                result = 10;
-                break;
+        if (pass == 0) {
+            RectFill(&rp, 13, first_row + 17, WIDTH - 14, first_row + HEIGHT - 18);
+        } else {
+            SetDrMd(&rp, COMPLEMENT);
+            RectFill(&rp, 7, first_row + 5, WIDTH - 26, first_row + HEIGHT - 10);
+        }
+        WaitBlit();
+
+        lock = p96LockBitMap(bitmap, (UBYTE*)&ri, sizeof(ri));
+        if (!lock) {
+            return 20;
+        }
+
+        int result = 0;
+        pixels = (UBYTE*)ri.Memory + first_row * ri.BytesPerRow;
+        for (unsigned y = 0; y < HEIGHT && !result; ++y) {
+            CopyMem(pixels + y * ri.BytesPerRow, bytes, line_bytes);
+            for (unsigned i = 0; i < line_bytes; ++i) {
+                unsigned x = i / cpp;
+                UBYTE expected = sample(i, y);
+                if ((x >= 13 && x <= WIDTH - 14 && y >= 17 && y <= HEIGHT - 18) ||
+                    (x == WIDTH + 1 && y == 0)) {
+                    expected = color[i % cpp];
+                }
+                if (pass == 1 && x >= 7 && x <= WIDTH - 26 && y >= 5 && y <= HEIGHT - 10 && i % cpp < 3) {
+                    expected ^= 0xff;
+                }
+                if (bytes[i] != expected) {
+                    printf("Mismatch at row %u byte %u, pen %u, pass %u\n", y, i, pen, pass);
+                    result = 10;
+                    break;
+                }
             }
         }
+        p96UnlockBitMap(bitmap, lock);
+
+        if (!sequence(&completed) || completed == old) {
+            puts("No hardware completion for public RectFill");
+            return 20;
+        }
+        printf("%s pen %u: sequence %lu -> %lu, readback %s\n", pass ? "InvertRect" : "RectFill",
+            pen, old, completed, result ? "failed" : "passed");
+        if (result) {
+            return result;
+        }
     }
-    p96UnlockBitMap(bitmap, lock);
-    if (!sequence(&completed) || completed == old) {
-        puts("No hardware completion for public RectFill");
-        return 20;
-    }
-    printf("RectFill pen %u: sequence %lu -> %lu, readback %s\n", pen, old, completed,
-        result ? "failed" : "passed");
-    return result;
+    return 0;
 }
 
 int main(void)

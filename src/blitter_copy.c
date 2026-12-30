@@ -159,24 +159,34 @@ size_t encodeIntelBcsCopy(const struct IntelRcsMapping* maps, unsigned count,
     return needed;
 }
 
-size_t encodeIntelBcsFill(const struct IntelRcsMapping* maps, unsigned count,
+size_t encodeIntelBcsColor(const struct IntelRcsMapping* maps, unsigned count,
     const struct IntelBltSurface* dst, struct IntelBltRect rect, unsigned cpp,
-    uint32_t color, uint32_t* words, size_t capacity)
+    enum IntelBltColorOp op, uint32_t color, uint32_t* words, size_t capacity)
 {
     struct BltPlane to;
     if (!words || ((uintptr_t)words & 3) || capacity < 8 ||
+        (op != INTEL_BLT_FILL && op != INTEL_BLT_INVERT) ||
         (cpp != 1 && cpp != 2 && cpp != 4) || !rect.width || !rect.height ||
         !sizeIntelRcsTables(maps, count) || !plane(maps, count, dst, cpp, true, &to) ||
         !fits(dst, &to, rect.x, rect.y, rect.width, rect.height)) {
         return 0;
     }
 
-    /* KBL PRM vol. 2a pp.1270-1271: XY_COLOR_BLT, solid-pattern copy.
-     * Linear destination pitch is in bytes, as for XY_SRC_COPY_BLT. */
+    /* KBL PRM vol. 2a pp.1270-1271, XY_COLOR_BLT. ROP 0xf0 copies the
+     * pattern, 0x55 complements the destination. At 32 bpp bit 20 enables
+     * RGB writes and bit 21 enables alpha writes. */
+    bool invert = op == INTEL_BLT_INVERT;
+    unsigned channels = cpp == 4 ? (invert ? 1 : 3) : 0;
+    unsigned rop = invert ? 0x55 : 0xf0;
     unsigned depth = cpp == 4 ? 3 : cpp == 2 ? 1 : 0;
     unsigned x = rect.x + to.x_offset;
-    words[0] = intelGpuWord(0x54000005U | (cpp == 4 ? 3U << 20 : 0));
-    words[1] = intelGpuWord(depth << 24 | 0xf00000U | to.pitch);
+
+    if (invert) {
+        color = 0;
+    }
+
+    words[0] = intelGpuWord(0x54000005U | (channels << 20));
+    words[1] = intelGpuWord(depth << 24 | rop << 16 | to.pitch);
     words[2] = intelGpuWord(rect.y << 16 | x);
     words[3] = intelGpuWord((rect.y + rect.height) << 16 | (x + rect.width));
     words[4] = intelGpuWord((uint32_t)to.address);

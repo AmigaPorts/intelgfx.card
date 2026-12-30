@@ -153,30 +153,45 @@ static void blitRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri as
     }
 }
 
-static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD x asm("d0"),
-    WORD y asm("d1"), WORD width asm("d2"), WORD height asm("d3"), ULONG pen asm("d4"), UBYTE mask asm("d5"),
-    RGBFTYPE format asm("d7"))
+static enum IntelBltCopyResult colorRect(struct BoardInfo* board, struct RenderInfo* ri, WORD x, WORD y,
+    WORD width, WORD height, ULONG pen, RGBFTYPE format, enum IntelBltColorOp op)
 {
     struct IntelBlitter* blitter = (APTR)board->CardData[1];
     struct IntelBltSurface to;
     unsigned cpp = pixelSize(format);
-    enum IntelBltCopyResult result = INTEL_BLT_COPY_REJECTED;
 
-    if (blitter && blitter->queue.enabled && (format != RGBFB_CLUT || mask == 255) &&
-        surface(board, ri, cpp, x, y, width, height, &to)) {
-        struct ExecBase* SysBase = board->ExecBase;
-        struct IntelBltRect rect = {(unsigned)x, (unsigned)y, (unsigned)width, (unsigned)height};
-        ULONG color = cpp == 4 ? __builtin_bswap32(pen) : cpp == 2 ? __builtin_bswap16((UWORD)pen) : pen;
-
-        ObtainSemaphore(&board->BoardLock);
-        bool submitted = submitIntelBcsFill(&blitter->engine, COMMAND, &blitter->batch, &to, rect, cpp, color);
-        // A solid fill has no source or staging pass. Check it sooner.
-        result = completeBlit(blitter, submitted, 125, rect.width * rect.height * cpp <= 64U * 1024);
-        ReleaseSemaphore(&board->BoardLock);
+    if (!blitter || !blitter->queue.enabled || !surface(board, ri, cpp, x, y, width, height, &to)) {
+        return INTEL_BLT_COPY_REJECTED;
     }
 
-    if (result == INTEL_BLT_COPY_REJECTED) {
+    struct ExecBase* SysBase = board->ExecBase;
+    struct IntelBltRect rect = {(unsigned)x, (unsigned)y, (unsigned)width, (unsigned)height};
+    ULONG color = cpp == 4 ? __builtin_bswap32(pen) : cpp == 2 ? __builtin_bswap16((UWORD)pen) : pen;
+
+    ObtainSemaphore(&board->BoardLock);
+    bool submitted = submitIntelBcsColor(&blitter->engine, COMMAND, &blitter->batch, &to, rect, cpp, op, color);
+    enum IntelBltCopyResult result = completeBlit(blitter, submitted, 125, rect.width * rect.height * cpp <= 64U * 1024);
+    ReleaseSemaphore(&board->BoardLock);
+    return result;
+}
+
+static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD x asm("d0"),
+    WORD y asm("d1"), WORD width asm("d2"), WORD height asm("d3"), ULONG pen asm("d4"), UBYTE mask asm("d5"),
+    RGBFTYPE format asm("d7"))
+{
+    if ((format == RGBFB_CLUT && mask != 255) ||
+        colorRect(board, ri, x, y, width, height, pen, format, INTEL_BLT_FILL) == INTEL_BLT_COPY_REJECTED) {
         board->FillRectDefault(board, ri, x, y, width, height, pen, mask, format);
+    }
+}
+
+static void invertRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD x asm("d0"),
+    WORD y asm("d1"), WORD width asm("d2"), WORD height asm("d3"), UBYTE mask asm("d4"), RGBFTYPE format asm("d7"))
+{
+    // Replaying an inversion after submission could undo the GPU's work.
+    if (mask != 255 ||
+        colorRect(board, ri, x, y, width, height, 0, format, INTEL_BLT_INVERT) == INTEL_BLT_COPY_REJECTED) {
+        board->InvertRectDefault(board, ri, x, y, width, height, mask, format);
     }
 }
 
@@ -300,6 +315,9 @@ void installIntelBlitter(struct IntelBlitter* b, struct IntelGraphics* hardware,
     installResetHook(b);
     board->CardData[1] = (ULONG)b;
     board->FillRect = fillRect;
+    if (board->InvertRectDefault) {
+        board->InvertRect = invertRect;
+    }
     board->BlitRect = blitRect;
     board->BlitRectNoMaskComplete = blitComplete;
     board->Flags |= BIF_BLITTER;

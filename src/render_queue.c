@@ -275,8 +275,8 @@ bool submitIntelBcsCopy(struct IntelRcsEngine* engine, unsigned mapping, const s
     return submitCommandQueue(q, engine->regs, mapping, upload, 0, 4 * count);
 }
 
-bool submitIntelBcsFill(struct IntelRcsEngine* engine, unsigned mapping, const struct IntelRcsRegion* upload,
-    const struct IntelBltSurface* dst, struct IntelBltRect rect, unsigned cpp, uint32_t color)
+bool submitIntelBcsColor(struct IntelRcsEngine* engine, unsigned mapping, const struct IntelRcsRegion* upload,
+    const struct IntelBltSurface* dst, struct IntelBltRect rect, unsigned cpp, enum IntelBltColorOp op, uint32_t color)
 {
     if (!engine || !engine->queue || !engine->regs || !engine->gt_wake) {
         return false;
@@ -294,7 +294,7 @@ bool submitIntelBcsFill(struct IntelRcsEngine* engine, unsigned mapping, const s
     }
 
     _Alignas(4) uint32_t words[8];
-    size_t count = encodeIntelBcsFill(q->mappings, q->mapping_count, dst, rect, cpp, color, words, 8);
+    size_t count = encodeIntelBcsColor(q->mappings, q->mapping_count, dst, rect, cpp, op, color, words, 8);
     if (!count) {
         return false;
     }

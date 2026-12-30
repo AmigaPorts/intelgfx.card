@@ -64,8 +64,9 @@ static bool execute(const uint32_t* p, size_t count)
             unsigned depth = control >> 24;
             CHECK(depth == 0 || depth == 1 || depth == 3);
             unsigned cpp = depth == 3 ? 4 : depth + 1;
-            CHECK(opcode == (cpp == 4 ? 0x54300005U : 0x54000005U));
-            CHECK((control & 0x00ff0000U) == 0x00f00000U);
+            unsigned rop = (control >> 16) & 255;
+            CHECK(rop == 0xf0 || rop == 0x55);
+            CHECK(opcode == (cpp != 4 ? 0x54000005U : rop == 0x55 ? 0x54100005U : 0x54300005U));
 
             unsigned pitch = control & 65535;
             unsigned first = intelGpuWord(p[i+2]), last = intelGpuWord(p[i+3]);
@@ -78,7 +79,15 @@ static bool execute(const uint32_t* p, size_t count)
             for (unsigned row = 0; row < height; ++row) {
                 for (unsigned pixel = 0; pixel < width; ++pixel) {
                     for (unsigned byte = 0; byte < cpp; ++byte) {
-                        video[dst + row * pitch + pixel * cpp + byte] = color >> (byte * 8);
+                        size_t at = dst + row * pitch + pixel * cpp + byte;
+                        if (byte == 3 && !(opcode & (1U << 21))) {
+                            continue;
+                        }
+                        if (rop == 0x55) {
+                            video[at] ^= 0xff;
+                        } else {
+                            video[at] = color >> (byte * 8);
+                        }
                     }
                 }
             }
@@ -267,7 +276,7 @@ static bool nearLastRow(void)
     return true;
 }
 
-static bool solidFill(unsigned cpp, unsigned mapping, unsigned leading)
+static bool colorBlt(unsigned cpp, unsigned mapping, unsigned leading, enum IntelBltColorOp op)
 {
     struct IntelBltSurface dst = {mapping, 64 + leading * cpp, 128, 24, 21};
     struct IntelBltRect rect = {3, 5, 17, 11};
@@ -281,24 +290,30 @@ static bool solidFill(unsigned cpp, unsigned mapping, unsigned leading)
     for (unsigned row = rect.y; row < rect.y + rect.height; ++row) {
         for (unsigned x = rect.x; x < rect.x + rect.width; ++x) {
             for (unsigned byte = 0; byte < cpp; ++byte) {
-                expected[dst_byte + row * dst.pitch + x * cpp + byte] = color >> (byte * 8);
+                size_t at = dst_byte + row * dst.pitch + x * cpp + byte;
+                if (op == INTEL_BLT_FILL) {
+                    expected[at] = color >> (byte * 8);
+                } else if (byte < 3) {
+                    expected[at] ^= 0xff;
+                }
             }
         }
     }
 
     _Alignas(4) uint32_t words[10];
     memset(words, 0x37, sizeof(words));
-    CHECK(encodeIntelBcsFill(maps, 4, &dst, rect, cpp, color, words + 1, 8) == 8);
+    CHECK(encodeIntelBcsColor(maps, 4, &dst, rect, cpp, op, color, words + 1, 8) == 8);
     CHECK(execute(words + 1, 8) && !memcmp(video, expected, BYTES));
     CHECK(words[0] == 0x37373737 && words[9] == 0x37373737);
 
     memset(words, 0x37, sizeof(words));
-    CHECK(!encodeIntelBcsFill(maps, 4, &dst, rect, cpp, color, words + 1, 7));
+    CHECK(!encodeIntelBcsColor(maps, 4, &dst, rect, cpp, (enum IntelBltColorOp)99, color, words + 1, 8));
+    CHECK(!encodeIntelBcsColor(maps, 4, &dst, rect, cpp, op, color, words + 1, 7));
     rect.width = dst.width;
-    CHECK(!encodeIntelBcsFill(maps, 4, &dst, rect, cpp, color, words + 1, 8));
+    CHECK(!encodeIntelBcsColor(maps, 4, &dst, rect, cpp, op, color, words + 1, 8));
     rect.width = 17;
     rect.height = UINT32_MAX;
-    CHECK(!encodeIntelBcsFill(maps, 4, &dst, rect, cpp, color, words + 1, 8));
+    CHECK(!encodeIntelBcsColor(maps, 4, &dst, rect, cpp, op, color, words + 1, 8));
     for (unsigned i = 0; i < 10; ++i) {
         CHECK(words[i] == 0x37373737);
     }
@@ -310,7 +325,8 @@ int main(void)
     for (unsigned cpp = 1; cpp <= 4; cpp *= 2) {
         for (unsigned mapping = 0; mapping < 4; ++mapping) {
             for (unsigned leading = 0; leading < 4; ++leading) {
-                if (!solidFill(cpp, mapping, leading)) {
+                if (!colorBlt(cpp, mapping, leading, INTEL_BLT_FILL) ||
+                    !colorBlt(cpp, mapping, leading, INTEL_BLT_INVERT)) {
                     return 20;
                 }
             }
@@ -328,6 +344,7 @@ int main(void)
     }
     puts("378 guarded BCS copies: 8/16/32bpp, overlap directions, mixed pitches, physical aliases,");
     puts("disjoint columns, displaced views, scratch flush visibility, invalid bounds and GGTT fences.");
+    puts("48 guarded BCS inversions passed, including 32-bit alpha preservation.");
     puts("48 guarded BCS solid fills: native colors, 8/16/32bpp, high addresses and displaced views.");
     return 0;
 }
