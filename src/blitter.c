@@ -120,10 +120,18 @@ enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct R
     ObtainSemaphore(&board->BoardLock);
     bool submitted = submitIntelBcsCopy(&blitter->engine, COMMAND, &blitter->batch, &from, &to,
         rect, dx, dy, cpp, SCRATCH);
-    // Small copies can retire well before a millisecond. Use the same
-    // initial timer interval as fills and keep backing off until retirement.
+    // Scale the first wait with the copy size. Later waits still double
+    // up to one millisecond if the blitter has more work to retire.
     unsigned bytes = rect.width * rect.height * cpp;
-    ULONG delay = bytes <= 128U * 1024 ? 125 : 1000;
+    ULONG delay = 1000;
+    if (bytes <= 128U * 1024) {
+        delay = 125;
+    } else if (bytes <= 256U * 1024) {
+        delay = 250;
+    } else if (bytes <= 384U * 1024) {
+        delay = 500;
+    }
+
     enum IntelBltCopyResult result = completeBlit(blitter, submitted, delay);
     ReleaseSemaphore(&board->BoardLock);
     return result;
