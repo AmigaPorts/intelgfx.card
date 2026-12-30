@@ -23,7 +23,38 @@ import importlib.util
 import json
 import shlex
 import shutil
+import struct
 import subprocess
+
+
+def place_compiler(image):
+    """Ask LoadSeg to allocate the compiler from the high end of free memory."""
+    hunk_header = 0x3f3
+    hunk_code = 0x3e9
+    extended = 0xc0000000
+    memf_public = 1
+    memf_reverse = 1 << 18
+
+    # The linker emits a plain executable with no resident library names.
+    # Never discard existing memory requirements or reinterpret overlay tables.
+    kind, names, count, first, last = struct.unpack_from('>5I', image)
+    if kind != hunk_header or names or first or count != last + 1:
+        raise ValueError("Unexpected intelglslc HUNK_HEADER")
+
+    end = 20 + 4 * count
+    if end + 4 > len(image) or struct.unpack_from('>I', image, end)[0] != hunk_code:
+        raise ValueError("Expected intelglslc code after the hunk table")
+
+    # Keep code and its relocation targets together at the opposite end from
+    # the growing application heap. Each launch still gets fresh data and BSS.
+    table = bytearray()
+    for (size,) in struct.iter_unpack('>I', image[20:end]):
+        if size & extended:
+            raise ValueError("Unexpected intelglslc hunk memory attributes")
+        table.extend(struct.pack('>II', size | extended, memf_public | memf_reverse))
+
+    return image[:20] + table + image[end:]
+
 
 parser = ArgumentParser(description=__doc__)
 parser.add_argument("--mesa", type=Path, required=True, help="Patched Mesa 74b69717 source")
@@ -211,4 +242,8 @@ compat = [common / (n+'.o') for n in ('amiga_compat','amiga_malloc','os_amiga','
 libraries = [out / n for n in ('libintel_compiler.a','libintel_compiler_gen.a','libintel_compiler_nir.a','libisl-amiga.a')]
 common_names = ("blake3", "compiler", "glcpp", "glcpp_standalone", "glsl", "glsl_standalone", "glsl_util", "mesa_util", "mesa_util_c11", "nir")
 libraries += [common / ("lib" + name + ".a") for name in common_names]
-subprocess.run([port.GCC16+'g++',*port.TARGET,*port.TARGET_CXX,'-o',out/'intelglslc',probe,frontend,*objects,*compat,'-Wl,--start-group',*libraries,'-Wl,--end-group','-lstdc++','-lpthread','-latomic','-lm'],cwd=host,check=True)
+linked = out / 'intelglslc.hunk'
+subprocess.run([port.GCC16+'g++',*port.TARGET,*port.TARGET_CXX,'-o',linked,probe,frontend,*objects,*compat,'-Wl,--start-group',*libraries,'-Wl,--end-group','-lstdc++','-lpthread','-latomic','-lm'],cwd=host,check=True)
+executable = out / 'intelglslc'
+executable.write_bytes(place_compiler(linked.read_bytes()))
+shutil.copymode(linked, executable)
