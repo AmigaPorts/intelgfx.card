@@ -49,3 +49,4 @@ struct IntelPanelTiming {
 };
 
 BOOL readIntelPanelTiming(struct IntelGraphics* card, struct IntelPanelTiming* timing);
+LONG intelBacklight(struct IntelGraphics* card, LONG percent);

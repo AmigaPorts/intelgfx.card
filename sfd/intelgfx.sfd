@@ -1,5 +1,5 @@
 * SPDX-License-Identifier: MPL-2.0
-==id $Id: intelgfx.sfd 1.1 $
+==id $Id: intelgfx.sfd 1.2 $
 ==base _IntelGfxBase
 ==basetype struct Library *
 ==libname intelgfx.card
@@ -8,4 +8,7 @@
 ==include <intelgfx/render.h>
 const struct Intel3DInterface *GetIntel3DInterface(ULONG version) (D0)
 LONG IntelTrialRegistration(struct Library *registry,APTR memory,ULONG add) (A0,A1,D0)
+* Pass P96BMA_BOARDMEMBASE and a percentage from 1 to 100, or 0 to query.
+* Returns the current percentage, or -1 if unavailable.
+LONG IntelPanelBrightness(APTR memory,LONG percent) (A0,D0)
 ==end

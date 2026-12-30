@@ -551,6 +551,24 @@ static LONG trialRegistration(struct Library* registry asm("a0"), APTR memory as
 }
 #endif
 
+static LONG panelBrightness(APTR memory asm("a0"), LONG percent asm("d0"), struct IntelBase* base asm("a6"))
+{
+    struct ExecBase* SysBase = base->card.ExecBase;
+
+    for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
+        struct IntelCard* card = (APTR)node;
+        if (!card->initialized || !memory || card->board->MemoryBase != memory) {
+            continue;
+        }
+
+        ObtainSemaphore(&card->board->BoardLock);
+        LONG result = intelBacklight(&card->hardware, percent);
+        ReleaseSemaphore(&card->board->BoardLock);
+        return result;
+    }
+    return -1;
+}
+
 static const struct Intel3DInterface* getIntel3DInterface(ULONG version asm("d0"))
 {
     return version == INTEL_3D_INTERFACE_VERSION ? &intel3DInterface : NULL;
@@ -602,7 +620,10 @@ static const APTR functions[] = {openLib, closeLib, expungeLib, reserved, findCa
     getIntel3DInterface,
 #ifdef INTEL_RTG3D_TRIAL
     trialRegistration,
+#else
+    reserved,
 #endif
+    panelBrightness,
 #endif
     (APTR)-1};
 static const ULONG init_table[] = {sizeof(struct IntelBase), (ULONG)functions, 0, (ULONG)initLib};

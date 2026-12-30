@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 cmake_minimum_required(VERSION 3.14.0)
-project(intelgfx.card LANGUAGES C VERSION 1.1)
+project(intelgfx.card LANGUAGES C VERSION 1.2)
 
 option(INTEL_GPU_DIAGNOSTICS "Collect draw statistics and capture failed GPU submissions in T:" OFF)
 
@@ -30,6 +30,7 @@ target_compile_options(intelgfx_hardware PRIVATE -Os -m68040 -fomit-frame-pointe
 
 add_executable(intelgfx.card
     src/main.c
+    src/backlight.c
     src/edid.c
     src/blitter.c
     src/programmable.c
@@ -82,7 +83,18 @@ target_link_libraries(IntelGfxInfo PRIVATE intelgfx_hardware)
 target_compile_options(IntelGfxInfo PRIVATE -Os -m68040 -Wall -Wextra -Werror)
 target_link_options(IntelGfxInfo PRIVATE -m68040)
 install(TARGETS IntelGfxInfo RUNTIME DESTINATION Utilities)
+add_executable(IntelBrightness src/brightness.c)
+target_link_libraries(IntelBrightness PRIVATE intelgfx)
+target_compile_options(IntelBrightness PRIVATE -Os -m68040 -Wall -Wextra -Werror)
+target_link_options(IntelBrightness PRIVATE -m68040)
+install(TARGETS IntelBrightness RUNTIME DESTINATION Utilities)
 install(FILES LICENSE README.md DESTINATION Documentation/intelgfx.card)
+
+add_executable(IntelBacklightTest EXCLUDE_FROM_ALL tests/backlight.c src/backlight.c)
+target_include_directories(IntelBacklightTest PRIVATE include/private)
+target_link_libraries(IntelBacklightTest PRIVATE pcie)
+target_compile_options(IntelBacklightTest PRIVATE -Os -m68040 -Wall -Wextra -Werror)
+target_link_options(IntelBacklightTest PRIVATE -m68040)
 
 add_executable(IntelEdidTest EXCLUDE_FROM_ALL tests/edid.c src/edid.c)
 target_include_directories(IntelEdidTest PRIVATE include/private)
