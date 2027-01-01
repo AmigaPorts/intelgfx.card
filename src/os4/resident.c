@@ -7,6 +7,7 @@
 #include <interfaces/pcie.h>
 #include "render_alloc.h"
 
+#include <stddef.h>
 #include <dos/dos.h>
 #include <graphics/displayinfo.h>
 #include <interfaces/exec.h>
@@ -220,6 +221,9 @@ static const APTR cardMethods[] = {obtain, release, NULL, NULL, findCard, initCa
 static const APTR renderMethods[] = {
     obtain, release, NULL, NULL, findCard, initCard, getIntel3DInterface, (APTR)-1
 };
+
+_Static_assert(sizeof(renderMethods) - sizeof(APTR) ==
+    sizeof(struct IntelGfxIFace) - offsetof(struct IntelGfxIFace, Obtain), "Check the native Intel SFD");
 
 static const struct TagItem managerTags[] = {
     {MIT_Name, (ULONG)"__library"},

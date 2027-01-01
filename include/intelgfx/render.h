@@ -4,6 +4,7 @@
 #include <exec/types.h>
 #include <stdint.h>
 
+struct BoardInfo;
 struct Library;
 struct RenderInfo;
 struct Intel3DContext;

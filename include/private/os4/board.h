@@ -14,7 +14,7 @@ struct BoardInfo;
 // monitor. Only the card-owned fields are used. See P96 Driver Development
 // https://wiki.icomp.de/wiki/P96_Driver_Development
 #pragma pack(push, 2)
-enum { MODE_COUNT = 5, CHUNKY = 1, HI_COLOR = 2, TRUE_ALPHA = 4 };
+enum { MAXMODES = 5, CHUNKY = 1, HICOLOR = 2, TRUEALPHA = 4 };
 
 struct ModeInfo {
     struct Node Node;
@@ -34,7 +34,7 @@ struct LibResolution {
     char Name[22];
     ULONG DisplayID;
     UWORD Width, Height, Flags;
-    struct ModeInfo* Modes[MODE_COUNT];
+    struct ModeInfo* Modes[MAXMODES];
     struct BoardInfo* BoardInfo;
     APTR Private;
 };
@@ -69,10 +69,10 @@ struct BoardInfo {
     UWORD SoftSpriteFlags;
     UBYTE sprite[6];
     UWORD BoardNum, RGBFormats;
-    UWORD MaxHorValue[MODE_COUNT], MaxVerValue[MODE_COUNT];
-    UWORD MaxHorResolution[MODE_COUNT], MaxVerResolution[MODE_COUNT];
+    UWORD MaxHorValue[MAXMODES], MaxVerValue[MAXMODES];
+    UWORD MaxHorResolution[MAXMODES], MaxVerResolution[MAXMODES];
     ULONG MaxMemorySize, MaxChunkSize, MemoryClock;
-    ULONG PixelClockCount[MODE_COUNT];
+    ULONG PixelClockCount[MAXMODES];
     APTR AllocCardMem;
     APTR FreeCardMem;
 

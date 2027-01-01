@@ -40,12 +40,12 @@ _Static_assert(sizeof(board_name) + sizeof("65535-P96Mode") - 1 <= sizeof(((stru
     "Picasso96 preview name must fit the resolution record");
 static const ULONG init_table[];
 
-struct IntelCard {
+struct IntelBoard {
     struct Node node;
     struct IntelGraphics hardware;
     struct IntelScanout scanout;
     struct IntelBlitter blitter;
-    struct BoardInfo* board;
+    struct BoardInfo* info;
     ULONG offset;
     UWORD pitch, bytes;
     BOOL initialized, selected, visible, panned;
@@ -59,6 +59,8 @@ struct IntelCard {
 #endif
 };
 
+#include "panel.h"
+
 struct IntelBase {
     struct CardBase card;
     struct List boards;
@@ -67,12 +69,12 @@ struct IntelBase {
 const struct Resident cardResident __attribute__((used, aligned(2))) = {RTC_MATCHWORD, (struct Resident*)&cardResident,
     (APTR)&rom_end, RTF_AUTOINIT, LIBRARY_VERSION, NT_LIBRARY, 0, (APTR)device_name, (APTR)device_id, (APTR)init_table};
 
-static struct IntelCard* findInstance(struct IntelBase* base, struct BoardInfo* board)
+static struct IntelBoard* findInstance(struct IntelBase* base, struct BoardInfo* board)
 {
     for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
-        struct IntelCard* card = (APTR)node;
+        struct IntelBoard* card = (APTR)node;
 
-        if (card->board == board) {
+        if (card->info == board) {
             return card;
         }
     }
@@ -94,7 +96,7 @@ static BOOL findCard(struct BoardInfo* board asm("a0"), struct IntelBase* base a
     if (!PCIEBase) {
         return FALSE;
     }
-    struct IntelCard* card = AllocMem(sizeof(*card), MEMF_PUBLIC | MEMF_CLEAR);
+    struct IntelBoard* card = AllocMem(sizeof(*card), MEMF_PUBLIC | MEMF_CLEAR);
     if (card) {
         struct pci_dev* device = NULL;
         while ((device = pci_find_device(0x8086, 0x5917, device))) {
@@ -103,7 +105,7 @@ static BOOL findCard(struct BoardInfo* board asm("a0"), struct IntelBase* base a
             }
 
             if (acquireIntelScanout(&card->hardware, &card->scanout)) {
-                card->board = board;
+                card->info = board;
                 board->MemoryBase = card->scanout.memory;
                 board->MemorySize = card->scanout.memory_size;
                 board->MemorySpaceBase = board->MemoryBase;
@@ -117,191 +119,6 @@ static BOOL findCard(struct BoardInfo* board asm("a0"), struct IntelBase* base a
     }
     CloseLibrary(PCIEBase);
     return FALSE;
-}
-
-static unsigned pixelBytes(const struct BoardInfo* board, RGBFTYPE format)
-{
-    switch (format) {
-        case RGBFB_CLUT:
-            return (board->RGBFormats & RGBFF_CLUT) ? 1 : 0;
-        case RGBFB_R5G6B5PC:
-            return 2;
-        case RGBFB_B8G8R8A8:
-            return 4;
-        default:
-            return 0;
-    }
-}
-
-static UWORD calculatePitch(struct BoardInfo* board asm("a0"), UWORD width asm("d0"), UWORD height asm("d1"),
-    struct ModeInfo* mode asm("a1"), RGBFTYPE format asm("d7"))
-{
-    (void)height;
-    (void)mode;
-    unsigned bytes = pixelBytes(board, format);
-    ULONG pitch = ((ULONG)width * bytes + 63) & ~63UL;
-    return bytes && pitch <= 65472 ? pitch : 0;
-}
-
-static APTR calculateMemory(struct BoardInfo* board asm("a0"), APTR memory asm("a1"),
-    struct RenderInfo* render asm("d0"), RGBFTYPE format asm("d7"))
-{
-    (void)render;
-    return pixelBytes(board, format) ? memory : NULL;
-}
-
-// The newer Picasso96 callback passes an additional word in D1.
-static APTR calculateMemoryWithD1(struct BoardInfo* board asm("a0"), APTR memory asm("a1"),
-    struct RenderInfo* render asm("d0"), UWORD extra asm("d1"), RGBFTYPE format asm("d7"))
-{
-    (void)extra;
-    return calculateMemory(board, memory, render, format);
-}
-
-static ULONG compatibleFormats(struct BoardInfo* board asm("a0"), RGBFTYPE format asm("d7"))
-{
-    return pixelBytes(board, format) ? board->RGBFormats : 0;
-}
-
-static void show(struct IntelCard* card)
-{
-    if (card->selected && card->visible && card->panned && card->board->ModeInfo) {
-        struct ModeInfo* mode = card->board->ModeInfo;
-        programIntelScanout(&card->hardware, &card->scanout, card->offset, card->pitch,
-            mode->Width, mode->Height, card->bytes, (const UBYTE*)card->board->CLUT);
-    }
-}
-
-static void setGeometry(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), BOOL border asm("d0"))
-{
-    struct IntelCard* card = (APTR)board->CardData[0];
-    struct IntelPanelTiming* panel = &card->scanout.panel;
-    if (!mode || mode->Width != panel->width || mode->Height != panel->height ||
-        (mode->Depth != 16 && mode->Depth != 32 && !(mode->Depth == 8 && card->scanout.indexed_supported))) {
-        return;
-    }
-    if (board->Depth != mode->Depth) {
-        card->panned = FALSE;
-    }
-    board->ModeInfo = mode;
-    board->Border = border;
-    board->Depth = mode->Depth;
-}
-
-static void setPanning(struct BoardInfo* board asm("a0"), UBYTE* memory asm("a1"), UWORD width asm("d0"),
-    UWORD height asm("d3"), WORD x asm("d1"), WORD y asm("d2"), RGBFTYPE format asm("d7"))
-{
-    (void)height; /* rtg.library 40 passes the virtual width only. */
-    struct IntelCard* card = (APTR)board->CardData[0];
-    unsigned bytes = pixelBytes(board, format);
-    ULONG pitch = calculatePitch(board, width, 0, NULL, format);
-    if (!bytes || !pitch || x < 0 || y < 0 || (ULONG)memory < (ULONG)board->MemoryBase ||
-        (ULONG)x + card->scanout.panel.width > width) {
-        return;
-    }
-
-    uint64_t offset = (ULONG)memory - (ULONG)board->MemoryBase + (uint64_t)(UWORD)y * pitch + (ULONG)x * bytes;
-    uint64_t end = offset + (uint64_t)(card->scanout.panel.height - 1) * pitch +
-        (ULONG)card->scanout.panel.width * bytes;
-    if (end > board->MemorySize || offset % bytes) {
-        return;
-    }
-    card->pitch = pitch;
-    card->offset = offset;
-    card->bytes = bytes;
-    card->panned = TRUE;
-    board->XOffset = x;
-    board->YOffset = y;
-    board->RGBFormat = format;
-    show(card);
-}
-
-static BOOL setDisplay(struct BoardInfo* board asm("a0"), BOOL enabled asm("d0"))
-{
-    struct IntelCard* card = (APTR)board->CardData[0];
-    card->visible = enabled;
-    if (enabled) {
-        show(card);
-    } else {
-        blankIntelScanout(&card->hardware, &card->scanout, TRUE);
-    }
-    return TRUE;
-}
-
-static BOOL setSwitch(struct BoardInfo* board asm("a0"), BOOL enabled asm("d0"))
-{
-    struct IntelCard* card = (APTR)board->CardData[0];
-    BOOL previous = board->MoniSwitch;
-    board->MoniSwitch = !!enabled;
-    card->selected = !!enabled;
-    if (enabled) {
-        show(card);
-    } else {
-        restoreIntelScanout(&card->hardware, &card->scanout);
-    }
-    return previous;
-}
-
-static void setDAC(struct BoardInfo* board asm("a0"), UWORD region asm("d0"), RGBFTYPE format asm("d7"))
-{
-    (void)region;
-    if (pixelBytes(board, format)) {
-        board->RGBFormat = format;
-    }
-}
-
-static void setColors(struct BoardInfo* board asm("a0"), UWORD first asm("d0"), UWORD count asm("d1"))
-{
-    struct IntelCard* card = (APTR)board->CardData[0];
-    if (board->RGBFormat == RGBFB_CLUT) {
-        setIntelPalette(&card->hardware, &card->scanout, first, count, (const UBYTE*)board->CLUT);
-    }
-}
-
-static LONG resolveClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), ULONG requested asm("d0"),
-    RGBFTYPE format asm("d7"))
-{
-    struct IntelCard* card = (APTR)board->CardData[0];
-    if (!mode || !requested || !pixelBytes(board, format)) {
-        return -1;
-    }
-    mode->PixelClock = card->scanout.panel.pixel_clock_hz;
-    return 0;
-}
-
-static ULONG getClock(struct BoardInfo* board asm("a0"), struct ModeInfo* mode asm("a1"), ULONG index asm("d0"),
-    RGBFTYPE format asm("d7"))
-{
-    (void)mode;
-    struct IntelCard* card = (APTR)board->CardData[0];
-    return index == 0 && pixelBytes(board, format) ? card->scanout.panel.pixel_clock_hz : 0;
-}
-
-static void setClock(struct BoardInfo* board asm("a0"))
-{
-    /* The one eDP timing uses the active link clock. */
-    (void)board;
-}
-
-static void setMemoryMode(struct BoardInfo* board asm("a0"), RGBFTYPE format asm("d7"))
-{
-    /* All supported formats share the linear GGTT aperture. */
-    (void)board;
-    (void)format;
-}
-
-static BOOL syncState(struct BoardInfo* board asm("a0"), BOOL expected asm("d0"))
-{
-    (void)expected;
-    struct IntelCard* card = (APTR)board->CardData[0];
-    return intelVerticalBlank(&card->hardware, &card->scanout.panel);
-}
-
-static void waitSync(struct BoardInfo* board asm("a0"), BOOL end asm("d0"))
-{
-    struct IntelCard* card = (APTR)board->CardData[0];
-    for (unsigned i = 0; i < 65536 && intelVerticalBlank(&card->hardware, &card->scanout.panel) == !!end; ++i) {
-    }
 }
 
 static ULONG findDisplayFamily(struct GfxBase* GfxBase)
@@ -321,7 +138,7 @@ static BOOL initCard(struct BoardInfo* board asm("a0"), const char** tooltypes a
     struct IntelBase* base asm("a6"))
 {
     (void)tooltypes;
-    struct IntelCard* card = findInstance(base, board);
+    struct IntelBoard* card = findInstance(base, board);
     if (!card || card->initialized || board->CardData[0] || board->BoardNum > 9) {
         return FALSE;
     }
@@ -395,29 +212,7 @@ static BOOL initCard(struct BoardInfo* board asm("a0"), const char** tooltypes a
     resolution->Flags = P96F_PUBLIC;
     resolution->BoardInfo = board;
 
-    for (unsigned i = 0; i < MAXMODES; ++i) {
-        const BOOL supported = (i == CHUNKY && indexed) || i == HICOLOR || i == TRUEALPHA;
-        board->MaxHorValue[i] = supported ? panel->htotal : 0;
-        board->MaxVerValue[i] = supported ? panel->vtotal : 0;
-        board->MaxHorResolution[i] = supported ? panel->width : 0;
-        board->MaxVerResolution[i] = supported ? panel->height : 0;
-        board->PixelClockCount[i] = supported ? 1 : 0;
-        if (supported) {
-            struct ModeInfo* mode = i == CHUNKY ? indexed : i == HICOLOR ? rgb565 : xrgb;
-            mode->Width = panel->width;
-            mode->Height = panel->height;
-            mode->Depth = i == CHUNKY ? 8 : i == HICOLOR ? 16 : 32;
-            mode->PixelClock = panel->pixel_clock_hz;
-            mode->HorTotal = panel->htotal;
-            mode->VerTotal = panel->vtotal;
-            mode->HorSyncStart = panel->hsync_start - panel->width;
-            mode->VerSyncStart = panel->vsync_start - panel->height;
-            mode->HorSyncSize = panel->hsync_end - panel->hsync_start;
-            mode->VerSyncSize = panel->vsync_end - panel->vsync_start;
-            mode->Flags = (panel->hsync_positive ? GMF_HPOLARITY : 0) | (panel->vsync_positive ? GMF_VPOLARITY : 0);
-            resolution->Modes[i] = mode;
-        }
-    }
+    setPanelModes(board, resolution, panel, indexed, rgb565, xrgb);
 
     AddTail((struct List*)&board->ResolutionsList, &resolution->Node);
     card->visible = TRUE;
@@ -454,7 +249,7 @@ static BPTR expungeLib(struct IntelBase* base asm("a6"))
         return 0;
     }
     while (base->boards.lh_Head->ln_Succ) {
-        struct IntelCard* card = (APTR)base->boards.lh_Head;
+        struct IntelBoard* card = (APTR)base->boards.lh_Head;
         // P96 retains initialized callbacks and video-memory allocations.
         if (card->initialized) {
             return 0;
@@ -510,8 +305,8 @@ struct Intel3DContext* openIntel3DOnBoard(struct Library* library, const struct 
     struct IntelBase* base = (struct IntelBase*)library;
     struct ExecBase* SysBase = base->card.ExecBase;
     for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
-        struct IntelCard* card = (APTR)node;
-        struct BoardInfo* board = card->board;
+        struct IntelBoard* card = (APTR)node;
+        struct BoardInfo* board = card->info;
         uintptr_t bitmap = (uintptr_t)surface->Memory;
         uintptr_t start = (uintptr_t)board->MemoryBase;
         if (!card->initialized || board->CardBase != &base->card || board->CardData[0] != (ULONG)card ||
@@ -540,10 +335,10 @@ static LONG trialRegistration(struct Library* registry asm("a0"), APTR memory as
     ULONG add asm("d0"), struct IntelBase* base asm("a6"))
 {
     for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
-        struct IntelCard* card = (APTR)node;
+        struct IntelBoard* card = (APTR)node;
 
-        if (card->initialized && card->board->MemoryBase == memory) {
-            return intelRTGTrialRegistration(&card->trial, &base->card.LibBase, card->board, registry, add);
+        if (card->initialized && card->info->MemoryBase == memory) {
+            return intelRTGTrialRegistration(&card->trial, &base->card.LibBase, card->info, registry, add);
         }
     }
 
@@ -556,14 +351,14 @@ static LONG panelBrightness(APTR memory asm("a0"), LONG percent asm("d0"), struc
     struct ExecBase* SysBase = base->card.ExecBase;
 
     for (struct Node* node = base->boards.lh_Head; node->ln_Succ; node = node->ln_Succ) {
-        struct IntelCard* card = (APTR)node;
-        if (!card->initialized || !memory || card->board->MemoryBase != memory) {
+        struct IntelBoard* card = (APTR)node;
+        if (!card->initialized || !memory || card->info->MemoryBase != memory) {
             continue;
         }
 
-        ObtainSemaphore(&card->board->BoardLock);
+        ObtainSemaphore(&card->info->BoardLock);
         LONG result = intelBacklight(&card->hardware, percent);
-        ReleaseSemaphore(&card->board->BoardLock);
+        ReleaseSemaphore(&card->info->BoardLock);
         return result;
     }
     return -1;
@@ -588,8 +383,8 @@ static void runTest(struct IntelBase* base asm("a6"), struct IntelFixtureReport*
     report->step = INTEL_FIXTURE_ABSENT;
     struct ExecBase* SysBase = base->card.ExecBase;
     for (struct Node* n = base->boards.lh_Head; n->ln_Succ; n = n->ln_Succ) {
-        struct IntelCard* card = (APTR)n;
-        struct BoardInfo* board = card->board;
+        struct IntelBoard* card = (APTR)n;
+        struct BoardInfo* board = card->info;
         if (!card->initialized || board->CardBase != &base->card || board->CardData[0] != (ULONG)card) {
             continue;
         }

@@ -384,8 +384,8 @@ static int callbacks(const struct IntelScanout* state, bool indexed)
     CHECK(board.AllocCardMem == &board && board.FreeCardMem == &display);
     CHECK(board.ResolutionsList.mlh_Head == (APTR)&display.resolution.Node);
     CHECK(!strcmp(display.resolution.Node.ln_Name, "P96-2:" INTEL_BOARD_NAME));
-    CHECK(display.resolution.Modes[HI_COLOR] == &display.rgb565 && display.rgb565.Depth == 16);
-    CHECK(display.resolution.Modes[TRUE_ALPHA] == &display.xrgb && display.xrgb.Depth == 32);
+    CHECK(display.resolution.Modes[HICOLOR] == &display.rgb565 && display.rgb565.Depth == 16);
+    CHECK(display.resolution.Modes[TRUEALPHA] == &display.xrgb && display.xrgb.Depth == 32);
     CHECK(!!display.resolution.Modes[CHUNKY] == indexed && !!(board.RGBFormats & RGBFF_CLUT) == indexed);
     CHECK(board.CalculateBytesPerRow(&board, 641, RGBFB_B8G8R8A8) == 2624);
     CHECK(board.CalculateBytesPerRow(&board, 640, RGBFB_R5G6B5PC) == 1280);

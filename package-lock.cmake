@@ -8,7 +8,8 @@ CPMDeclarePackage(CPMLicenses.cmake
 )
 # Common CMake additions for Amiga
 CPMDeclarePackage(CMakeAmigaCommon
-  GIT_TAG 1.0.9
+  VERSION 1.0.9
+  GIT_TAG 643f6aed4d688a57c5aade09a4da745f76034b3a
   GITHUB_REPOSITORY AmigaPorts/cmake-amiga-common-library
 )
 # Emu68 devicetree.resource

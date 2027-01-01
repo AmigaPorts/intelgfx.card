@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "render_probe.h"
+#ifdef __amigaos4__
+#include "os4/board.h"
+#else
 #include <boardinfo.h>
+#endif
 #include "scanout.h"
 
 static ULONG first_page;
