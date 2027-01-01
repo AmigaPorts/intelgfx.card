@@ -8,11 +8,19 @@
 #include "blitter.h"
 #include "render_fill.h"
 
-#include <boardinfo.h>
+#ifdef __amigaos4__
+#include "render_alloc.h"
+#define ALLOC_RENDER_DATA(size) allocIntelRenderData(IExec, (size))
+#define FREE_RENDER_DATA(data, size) FreeVec(data)
+#else
 #include <exec/memory.h>
-#define __NOLIBBASE__
-#include <proto/exec.h>
+#define ALLOC_RENDER_DATA(size) AllocMem((size), MEMF_PUBLIC | MEMF_CLEAR)
+#define FREE_RENDER_DATA(data, size) FreeMem((data), (size))
+#endif
+#include "render_board.h"
+#ifdef INTEL_GPU_DIAGNOSTICS
 #include <proto/dos.h>
+#endif
 #include <proto/pcie.h>
 
 enum { POLLS = 8192, ALIGNMENT = 64 };
@@ -67,11 +75,11 @@ struct IntelColorStorage {
 static void freeCardImages(struct Intel3DContext* context, struct Intel3DResource* retired)
 {
     struct Intel3DDevice* device = context->device;
-    struct ExecBase* SysBase = device->hardware->exec;
+    RENDER_EXEC(device->hardware->exec);
     while (retired) {
         struct Intel3DResource* next = retired->next;
-        device->board->FreeCardMem(device->board, retired->card_allocation);
-        FreeMem(retired, retired->bytes);
+        freeIntelCardMemory(device->board, retired->card_allocation);
+        FREE_RENDER_DATA(retired, retired->bytes);
         retired = next;
     }
 }
@@ -79,7 +87,7 @@ static void freeCardImages(struct Intel3DContext* context, struct Intel3DResourc
 static void reapCardImages(struct Intel3DContext* context)
 {
     struct Intel3DDevice* device = context->device;
-    struct ExecBase* SysBase = device->hardware->exec;
+    RENDER_EXEC(device->hardware->exec);
     ObtainSemaphore(&device->renderer.lock);
     struct Intel3DResource* retired = context->retired_card_images;
     context->retired_card_images = NULL;
@@ -130,7 +138,7 @@ static void destroyResource(struct IntelResourceGeneration* generation)
         return;
     }
 
-    struct ExecBase* SysBase = context->device->hardware->exec;
+    RENDER_EXEC(context->device->hardware->exec);
     if (resource->dma_bytes) {
         ULONG prepared = resource->dma_bytes;
         CachePostDMA((APTR)(context->device->vertex_dma.cpu + resource->offset / 4),
@@ -145,15 +153,15 @@ static void destroyResource(struct IntelResourceGeneration* generation)
         *link = resource->arena_next;
     }
 
-    FreeMem(resource, resource->bytes);
+    FREE_RENDER_DATA(resource, resource->bytes);
 }
 
 static struct Intel3DResource* newResource(struct Intel3DContext* context, enum IntelResourceKind kind,
     uint32_t binary_bytes)
 {
-    struct ExecBase* SysBase = context->device->hardware->exec;
+    RENDER_EXEC(context->device->hardware->exec);
     uint32_t size = sizeof(struct Intel3DResource) + binary_bytes;
-    struct Intel3DResource* resource = AllocMem(size, MEMF_PUBLIC | MEMF_CLEAR);
+    struct Intel3DResource* resource = ALLOC_RENDER_DATA(size);
     if (!resource) {
         return NULL;
     }
@@ -201,15 +209,15 @@ static void destroyTarget(struct IntelResourceGeneration* generation)
     struct Intel3DContext* context = (void*)((char*)target - offsetof(struct Intel3DContext, target));
     struct BoardInfo* board = context->device->board;
     if (context->depth_allocation) {
-        board->FreeCardMem(board, context->depth_allocation);
+        freeIntelCardMemory(board, context->depth_allocation);
     }
-    board->FreeCardMem(board, context->allocation);
+    freeIntelCardMemory(board, context->allocation);
 }
 
 static void releaseVertexDma(struct Intel3DDevice* device)
 {
     if (device->vertex_dma_allocation) {
-        struct Library* PCIEBase = device->hardware->pci;
+        INTEL_PCI(device->hardware);
         ReleaseDMAMemoryForBoard(device->hardware->device, device->vertex_dma_allocation,
             device->vertex_dma.bytes + 4095);
         device->vertex_dma_allocation = NULL;
@@ -220,8 +228,8 @@ static void releaseVertexDma(struct Intel3DDevice* device)
 static void prepareVertexDma(struct Intel3DDevice* device)
 {
     struct IntelGraphics* hardware = device->hardware;
-    struct Library* PCIEBase = hardware->pci;
-    struct ExecBase* SysBase = hardware->exec;
+    INTEL_PCI(hardware);
+    RENDER_EXEC(hardware->exec);
     ULONG size = upload_budget.vertices;
     ULONG allocation_size = size + 4095;
     UBYTE* allocation = AllocateDMAMemoryForBoard(hardware->device, allocation_size, 0);
@@ -270,18 +278,17 @@ struct Intel3DContext* openIntel3D(struct Intel3DDevice* device, ULONG format, U
         return NULL;
     }
 
-    struct ExecBase* SysBase = device->hardware->exec;
+    RENDER_EXEC(device->hardware->exec);
     struct BoardInfo* board = device->board;
     uint32_t pitch = alignedSize((uint32_t)width * cpp);
-    struct Intel3DContext* context = AllocMem(sizeof(*context), MEMF_PUBLIC | MEMF_CLEAR);
+    struct Intel3DContext* context = ALLOC_RENDER_DATA(sizeof(*context));
     if (!context) {
         return NULL;
     }
 
-    context->allocation = board->AllocCardMem(board, pitch * height + ALIGNMENT - 1,
-        FALSE, FALSE, 0, NULL, RGBFB_NONE);
+    context->allocation = allocIntelCardMemory(board, pitch * height + ALIGNMENT - 1);
     if (!context->allocation) {
-        FreeMem(context, sizeof(*context));
+        FREE_RENDER_DATA(context, sizeof(*context));
         return NULL;
     }
 
@@ -303,8 +310,8 @@ struct Intel3DContext* openIntel3D(struct Intel3DDevice* device, ULONG format, U
         }
 
         if (!ready) {
-            board->FreeCardMem(board, context->allocation);
-            FreeMem(context, sizeof(*context));
+            freeIntelCardMemory(board, context->allocation);
+            FREE_RENDER_DATA(context, sizeof(*context));
             return NULL;
         }
     }
@@ -326,17 +333,17 @@ bool prepareIntelDepthTarget(struct Intel3DContext* context)
 
     struct Intel3DDevice* device = context->device;
     struct BoardInfo* board = device->board;
-    struct ExecBase* SysBase = device->hardware->exec;
+    RENDER_EXEC(device->hardware->exec);
     ObtainSemaphore(&board->BoardLock);
     if (!context->depth_allocation) {
         uint32_t size = intelDepthAllocationSize(context->target.width, context->target.height);
-        APTR memory = board->AllocCardMem(board, size, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+        APTR memory = allocIntelCardMemory(board, size);
         if (memory) {
             if (bindIntelDepthAttachment(&device->renderer.workspace.aperture, (uintptr_t)memory, size,
                     context->target.width, context->target.height, &context->attachments)) {
                 context->depth_allocation = memory;
             } else {
-                board->FreeCardMem(board, memory);
+                freeIntelCardMemory(board, memory);
             }
         }
     }
@@ -370,7 +377,7 @@ static struct Intel3DProgram* createProgram(struct Intel3DContext* context, cons
     }
 
     struct Intel3DDevice* device = context->device;
-    struct ExecBase* SysBase = device->hardware->exec;
+    RENDER_EXEC(device->hardware->exec);
     ObtainSemaphore(&device->renderer.lock);
     struct Intel3DResource* resource = newResource(context, INTEL_RESOURCE_PROGRAM, bytes);
     if (resource) {
@@ -395,7 +402,7 @@ static void deleteResource(struct Intel3DContext* context, struct Intel3DResourc
     }
 
     struct Intel3DDevice* device = context->device;
-    struct ExecBase* SysBase = device->hardware->exec;
+    RENDER_EXEC(device->hardware->exec);
     ObtainSemaphore(&device->renderer.lock);
     if (resource->context == context && resource->live && resource->generation.kind == kind) {
         resource->live = false;
@@ -425,7 +432,7 @@ static bool allocVertexWords(struct Intel3DContext* context, uint32_t bytes, UWO
         return false;
     }
 
-    struct ExecBase* SysBase = device->hardware->exec;
+    RENDER_EXEC(device->hardware->exec);
     ObtainSemaphore(&device->renderer.lock);
     struct Intel3DResource* resource = newResource(context, INTEL_RESOURCE_VERTICES, 0);
     if (resource && !reserveUpload(resource, INTEL_RENDER_VERTICES, bytes + ((width * index_count + 3) & ~3UL))) {
@@ -464,7 +471,7 @@ bool publishIntelVertexUpload(struct Intel3DContext* context, const struct Intel
     }
 
     struct Intel3DResource* resource = (void*)upload->vertices;
-    struct ExecBase* SysBase = context->device->hardware->exec;
+    RENDER_EXEC(context->device->hardware->exec);
     ULONG prepared = resource->span;
 
     APTR cpu_physical = CachePreDMA((APTR)upload->words, &prepared, DMA_ReadFromRAM);
@@ -526,10 +533,10 @@ static struct Intel3DResource* allocCardImage(struct Intel3DContext* context, co
 
     reapCardImages(context);
     struct Intel3DDevice* device = context->device;
-    struct ExecBase* SysBase = device->hardware->exec;
+    RENDER_EXEC(device->hardware->exec);
     struct BoardInfo* board = device->board;
     ObtainSemaphore(&board->BoardLock);
-    APTR allocation = board->AllocCardMem(board, layout->bytes + ALIGNMENT - 1, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+    APTR allocation = allocIntelCardMemory(board, layout->bytes + ALIGNMENT - 1);
     if (!allocation) {
         ReleaseSemaphore(&board->BoardLock);
         return NULL;
@@ -567,7 +574,7 @@ static struct Intel3DResource* allocCardImage(struct Intel3DContext* context, co
     }
 
     if (!resource) {
-        board->FreeCardMem(board, allocation);
+        freeIntelCardMemory(board, allocation);
     }
     ReleaseSemaphore(&board->BoardLock);
     return resource;
@@ -625,7 +632,7 @@ static struct Intel3DImage* uploadImage(struct Intel3DContext* context,
     }
 
     struct Intel3DDevice* device = context->device;
-    struct ExecBase* SysBase = device->hardware->exec;
+    RENDER_EXEC(device->hardware->exec);
     bool use_arena = intelMipImageUsesArena(context, &layout);
     uintptr_t memory;
     struct Intel3DResource* resource;
@@ -672,7 +679,7 @@ struct Intel3DImage* uploadIntelMipImage(struct Intel3DContext* context, const s
     }
 
     struct Intel3DDevice* device = context->device;
-    struct ExecBase* SysBase = device->hardware->exec;
+    RENDER_EXEC(device->hardware->exec);
     uintptr_t memory;
     if (intelMipImageUsesArena(context, layout)) {
         ObtainSemaphore(&device->renderer.lock);
@@ -707,7 +714,7 @@ struct Intel3DImage* createIntelColorImage(struct Intel3DContext* context, unsig
     uintptr_t memory;
     struct Intel3DResource* resource = allocCardImage(context, &layout, INTEL_RESOURCE_COLOR_IMAGE, &memory);
     if (resource) {
-        struct ExecBase* SysBase = context->device->hardware->exec;
+        RENDER_EXEC(context->device->hardware->exec);
         CopyMem((APTR)packed, (APTR)memory, layout.bytes);
     }
     return (void*)resource;
@@ -864,7 +871,7 @@ static BOOL target(struct Intel3DContext* context, struct RenderInfo* surface)
 static void snapshotIntelProgress(struct Intel3DContext* context, ULONG out[20])
 {
     struct IntelRenderOwner* owner = &context->device->renderer;
-    struct ExecBase* SysBase = context->device->hardware->exec;
+    RENDER_EXEC(context->device->hardware->exec);
 
     ObtainSemaphore(&owner->lock);
     out[0] = intelFenceTime(context->device->hardware);
@@ -908,7 +915,7 @@ struct IntelFailedBatch {
 static void snapshotBatch(struct Intel3DContext* context, struct IntelFailedBatch* data)
 {
     struct IntelRenderOwner* o = &context->device->renderer;
-    struct ExecBase* SysBase = context->device->hardware->exec;
+    RENDER_EXEC(context->device->hardware->exec);
     ObtainSemaphore(&o->lock);
     if (o->streams.used && o->streams.first < o->streams.capacity && o->queue.storage.cpu) {
         const struct IntelDrawStream* f = &o->streams.streams[o->streams.first];
@@ -948,7 +955,7 @@ static BOOL present(struct Intel3DContext* context, const struct RenderInfo* des
     }
 
 #ifdef INTEL_GPU_DIAGNOSTICS
-    struct ExecBase* SysBase = context->device->hardware->exec;
+    RENDER_EXEC(context->device->hardware->exec);
     struct DosLibrary* DOSBase = (void*)OpenLibrary("dos.library", 37);
     if (DOSBase) {
         ULONG header[4] = {start, context->device->hardware->frequency,
@@ -1022,7 +1029,7 @@ static uint64_t queueColorClears(struct Intel3DContext* context, const struct In
 
     struct IntelRenderOwner* owner = &context->device->renderer;
     if (!context->solid) {
-        struct ExecBase* SysBase = context->device->hardware->exec;
+        RENDER_EXEC(context->device->hardware->exec);
         ObtainSemaphore(&owner->lock);
         context->solid = newResource(context, INTEL_RESOURCE_PROGRAM, 0);
         if (context->solid) {
@@ -1099,7 +1106,7 @@ static BOOL closeContext(struct Intel3DContext* context)
 
     struct Intel3DDevice* device = context->device;
     struct BoardInfo* board = device->board;
-    struct ExecBase* SysBase = device->hardware->exec;
+    RENDER_EXEC(device->hardware->exec);
     context->closing = true;
     if (context->last && !finish(context)) {
         if (status(context, context->last) != INTEL_3D_CANCELED) {
@@ -1130,7 +1137,7 @@ static BOOL closeContext(struct Intel3DContext* context)
     dropIntelGeneration(&context->target.generation);
     --device->contexts;
     ReleaseSemaphore(&board->BoardLock);
-    FreeMem(context, sizeof(*context));
+    FREE_RENDER_DATA(context, sizeof(*context));
     return TRUE;
 }
 

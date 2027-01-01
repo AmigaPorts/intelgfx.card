@@ -90,7 +90,7 @@ BOOL acquireIntelScanout(struct IntelGraphics* card, struct IntelScanout* state)
         return FALSE;
     }
 
-    struct Library* PCIEBase = card->pci;
+    INTEL_PCI(card);
     struct pci_dev* device = card->device;
     ULONG aperture = pci_read_config_long(0x18, device) & ~15UL;
     ULONG stolen = pci_read_config_long(0x5c, device) & 0xfff00000UL;
@@ -198,7 +198,7 @@ void releaseIntelScanout(struct IntelGraphics* card, struct IntelScanout* state)
 {
     if (state->memory) {
         restoreIntelScanout(card, state);
-        struct Library* PCIEBase = card->pci;
+        INTEL_PCI(card);
         ReleasePCIRegion(card->device, state->memory);
         state->memory = NULL;
     }

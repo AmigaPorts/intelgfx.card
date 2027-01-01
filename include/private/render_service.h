@@ -5,8 +5,12 @@
 #include <stdbool.h>
 
 struct IntelRenderService {
+#ifdef __amigaos4__
+    struct Task* task;
+#else
     struct Task task;
     ULONG stack[2048];
+#endif
     struct Task* waiter;
     ULONG reply_signal, work_signal;
     struct ExecBase* exec;

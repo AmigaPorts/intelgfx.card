@@ -1,17 +1,26 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include <intelgfx/program.h>
+#ifdef __amigaos4__
+#include <interfaces/intelgfx.h>
+#include <proto/Picasso96API.h>
+#else
 #include <proto/intelgfx.h>
+#include <proto/Picasso96.h>
+#include <boardinfo.h>
+#endif
 #include <proto/exec.h>
 #include <proto/intuition.h>
-#include <proto/Picasso96.h>
 
-#include <boardinfo.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 struct Library* IntelGfxBase;
 struct Library* P96Base;
+#ifdef __amigaos4__
+struct P96IFace* IP96;
+struct IntuitionIFace* IIntuition;
+#endif
 
 enum { WIDTH = 64, HEIGHT = 48, DEST_WIDTH = 80, DEST_HEIGHT = 64, DEST_X = 3, DEST_Y = 5 };
 
@@ -169,7 +178,7 @@ static int verify(const struct Intel3DInterface* api, struct Intel3DContext* con
     }
     memset(target.Memory, 0x55, target.BytesPerRow * HEIGHT);
 
-    static const ULONG transform[] = {
+    static const uint32_t transform[] = {
         0x3f800000, 0, 0, 0,
         0, 0x3f800000, 0, 0,
         0, 0, 0x3f800000, 0,
@@ -177,7 +186,7 @@ static int verify(const struct Intel3DInterface* api, struct Intel3DContext* con
     };
     _Alignas(4) struct {
         UWORD padding;
-        ULONG words[8];
+        uint32_t words[8];
     } channels = {0};
     const struct Intel3DSampler sampler = {image, INTEL_3D_REPEAT, INTEL_3D_REPEAT, FALSE, FALSE};
     struct Intel3DDraw draw = {
@@ -233,21 +242,44 @@ int main(int argc, char** argv)
 
     P96Base = OpenLibrary("Picasso96API.library", 2);
     IntelGfxBase = OpenLibrary("intelgfx.card", 1);
+#ifdef __amigaos4__
+    struct Library* intuition = OpenLibrary("intuition.library", 50);
+    IIntuition = intuition ? (APTR)GetInterface(intuition, "main", 1, NULL) : NULL;
+    IP96 = P96Base ? (APTR)GetInterface(P96Base, "main", 1, NULL) : NULL;
+    struct IntelGfxIFace* card = IntelGfxBase ? (APTR)GetInterface(IntelGfxBase, "main", 2, NULL) : NULL;
+    struct Screen* screen = IP96 && IIntuition ? LockPubScreen(NULL) : NULL;
+    bool available = card != NULL;
+#else
     struct Screen* screen = P96Base ? LockPubScreen(NULL) : NULL;
+    bool available = IntelGfxBase && IntelGfxBase->lib_NegSize >= 42 &&
+        (IntelGfxBase->lib_Version > 1 || IntelGfxBase->lib_Revision >= 1);
+#endif
     int result = 20;
-    if (screen && IntelGfxBase && IntelGfxBase->lib_NegSize >= 42 &&
-        (IntelGfxBase->lib_Version > 1 || IntelGfxBase->lib_Revision >= 1)) {
+    if (screen && available) {
+#ifdef __amigaos4__
+        const struct Intel3DInterface* api = card->GetIntel3DInterface(INTEL_3D_INTERFACE_VERSION);
+        const struct Intel3DInterface* newer = card->GetIntel3DInterface(INTEL_3D_INTERFACE_VERSION + 1);
+#else
         const struct Intel3DInterface* api = GetIntel3DInterface(INTEL_3D_INTERFACE_VERSION);
-        if (api && api->version == INTEL_3D_INTERFACE_VERSION && api->size >= sizeof(*api) &&
-            !GetIntel3DInterface(INTEL_3D_INTERFACE_VERSION + 1)) {
+        const struct Intel3DInterface* newer = GetIntel3DInterface(INTEL_3D_INTERFACE_VERSION + 1);
+#endif
+        if (api && api->version == INTEL_3D_INTERFACE_VERSION && api->size >= sizeof(*api) && !newer) {
             struct RenderInfo surface;
             struct BitMap* bitmap = screen->RastPort.BitMap;
+#ifdef __amigaos4__
+            // OS4.1 graphics.library 53 predates LockBitMapTagList (v54).
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
             LONG lock = p96LockBitMap(bitmap, (UBYTE*)&surface, sizeof(surface));
             if (lock) {
                 struct Intel3DContext* context = api->open(IntelGfxBase, &surface, WIDTH, HEIGHT);
                 struct Intel3DContext* dest = context ?
                     api->open(IntelGfxBase, &surface, DEST_WIDTH, DEST_HEIGHT) : NULL;
                 p96UnlockBitMap(bitmap, lock);
+#ifdef __amigaos4__
+#pragma GCC diagnostic pop
+#endif
 
                 struct RenderInfo destination;
                 if (dest && api->target(dest, &destination)) {
@@ -276,6 +308,20 @@ int main(int argc, char** argv)
     if (screen) {
         UnlockPubScreen(NULL, screen);
     }
+#ifdef __amigaos4__
+    if (card) {
+        DropInterface((struct Interface*)card);
+    }
+    if (IP96) {
+        DropInterface((struct Interface*)IP96);
+    }
+    if (IIntuition) {
+        DropInterface((struct Interface*)IIntuition);
+    }
+    if (intuition) {
+        CloseLibrary(intuition);
+    }
+#endif
     if (IntelGfxBase) {
         CloseLibrary(IntelGfxBase);
     }

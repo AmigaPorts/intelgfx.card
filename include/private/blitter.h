@@ -14,7 +14,11 @@ struct IntelBlitter {
     struct IntelRcsMapping mappings[3];
     struct IntelRcsRegion batch;
     struct IntelGraphics* hardware;
+#ifdef __amigaos4__
+    struct Interrupt reset;
+#else
     UWORD reset_stub[13];
+#endif
 };
 
 enum IntelBltSource {

@@ -38,7 +38,7 @@ struct Intel3DDraw {
     struct Intel3DProgram* program;
     struct Intel3DVertices* vertices;
     const struct Intel3DSampler* samplers;
-    const ULONG* uniforms[2]; /* VS/PS native-endian words, copied at queue time. */
+    const uint32_t* uniforms[2]; /* VS/PS native-endian words, copied at queue time. */
     ULONG uniform_words[2];
     ULONG first, count;
     UWORD sampler_count;

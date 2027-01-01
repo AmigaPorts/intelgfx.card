@@ -8,6 +8,13 @@
 
 #define INTEL_BOARD_NAME "UHD620"
 
+// Bind PCI calls to the current card in both hardware and scanout operations.
+#ifdef __amigaos4__
+#define INTEL_PCI(card) struct PCIEIFace* IPCIE = (card)->pci_iface
+#else
+#define INTEL_PCI(card) struct Library* PCIEBase = (card)->pci
+#endif
+
 struct IntelGraphics {
     struct IntelGraphicsPower power;
     struct ExecBase* exec;
@@ -19,6 +26,10 @@ struct IntelGraphics {
     ULONG mmio_size;
     struct timerequest clock;
     ULONG frequency;
+#ifdef __amigaos4__
+    struct PCIEIFace* pci_iface;
+    struct TimerIFace* timer;
+#endif
 };
 
 BOOL openIntelGraphics(struct IntelGraphics* card, struct ExecBase* exec, struct Library* pci, struct pci_dev* device);

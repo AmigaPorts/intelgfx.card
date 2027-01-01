@@ -1,9 +1,16 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "blitter.h"
 #include "fence_wait.h"
+#ifdef __amigaos4__
+#include "render_board.h"
+#define BLT_REG(name)
+#else
+#define BLT_REG(name) asm(name)
+#define RENDER_EXEC(base) struct ExecBase* SysBase = (base)
 #include <boardinfo.h>
 #define __NOLIBBASE__
 #include <proto/exec.h>
+#endif
 #include <proto/pcie.h>
 
 enum { PAGE = 4096, POLLS = 8192 };
@@ -44,7 +51,7 @@ static bool surface(struct BoardInfo* board, const struct RenderInfo* ri, unsign
 
 static enum IntelBltCopyResult completeBlit(struct IntelBlitter* blitter, bool submitted, ULONG delay, bool small)
 {
-    struct ExecBase* SysBase = blitter->hardware->exec;
+    RENDER_EXEC(blitter->hardware->exec);
     enum IntelBltCopyResult result = INTEL_BLT_COPY_REJECTED;
 
     // Direct-access bitmap owners may immediately read or reuse these pixels.
@@ -118,7 +125,7 @@ enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct R
         return INTEL_BLT_COPY_REJECTED;
     }
 
-    struct ExecBase* SysBase = board->ExecBase;
+    RENDER_EXEC(board->ExecBase);
     struct IntelBltRect rect = {(unsigned)sx, (unsigned)sy, (unsigned)width, (unsigned)height};
     ObtainSemaphore(&board->BoardLock);
     bool submitted = submitIntelBcsCopy(&blitter->engine, COMMAND, &blitter->batch, &from, &to,
@@ -142,14 +149,48 @@ enum IntelBltCopyResult copyIntelBltRect(struct BoardInfo* board, const struct R
     return result;
 }
 
-static void blitRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD sx asm("d0"),
-    WORD sy asm("d1"), WORD dx asm("d2"), WORD dy asm("d3"), WORD width asm("d4"), WORD height asm("d5"),
-    UBYTE mask asm("d6"), RGBFTYPE format asm("d7"))
+#ifdef __amigaos4__
+// Classic RTG 53 supplies 68k default vectors even for a PPC card. Only
+// rejected operations can be retried here. Replaying a submitted inversion
+// or an overlapping move could corrupt the image.
+static void defaultCopy(APTR callback, struct BoardInfo* board, struct RenderInfo* src, struct RenderInfo* dst,
+    WORD sx, WORD sy, WORD dx, WORD dy, WORD width, WORD height, UBYTE op, RGBFTYPE format)
+{
+    RENDER_EXEC(board->ExecBase);
+    const struct TagItem tags[] = {
+        {ET_RegisterA0, (ULONG)board}, {ET_RegisterA1, (ULONG)src}, {ET_RegisterA2, (ULONG)dst},
+        {ET_RegisterD0, (ULONG)sx}, {ET_RegisterD1, (ULONG)sy}, {ET_RegisterD2, (ULONG)dx},
+        {ET_RegisterD3, (ULONG)dy}, {ET_RegisterD4, (ULONG)width}, {ET_RegisterD5, (ULONG)height},
+        {ET_RegisterD6, op}, {ET_RegisterD7, format}, {TAG_DONE, 0}};
+
+    Emulate(callback, tags);
+}
+
+static void defaultColor(struct BoardInfo* board, struct RenderInfo* ri, WORD x, WORD y,
+    WORD width, WORD height, ULONG pen, UBYTE mask, RGBFTYPE format, bool invert)
+{
+    RENDER_EXEC(board->ExecBase);
+    const struct TagItem tags[] = {
+        {ET_RegisterA0, (ULONG)board}, {ET_RegisterA1, (ULONG)ri}, {ET_RegisterD0, (ULONG)x},
+        {ET_RegisterD1, (ULONG)y}, {ET_RegisterD2, (ULONG)width}, {ET_RegisterD3, (ULONG)height},
+        {ET_RegisterD4, invert ? mask : pen}, {ET_RegisterD5, mask}, {ET_RegisterD7, format}, {TAG_DONE, 0}};
+
+    Emulate(invert ? board->InvertRectDefault : board->FillRectDefault, tags);
+}
+#endif
+
+static void blitRect(struct BoardInfo* board BLT_REG("a0"), struct RenderInfo* ri BLT_REG("a1"), WORD sx BLT_REG("d0"),
+    WORD sy BLT_REG("d1"), WORD dx BLT_REG("d2"), WORD dy BLT_REG("d3"), WORD width BLT_REG("d4"), WORD height BLT_REG("d5"),
+    UBYTE mask BLT_REG("d6"), RGBFTYPE format BLT_REG("d7"))
 {
     if ((format == RGBFB_CLUT && mask != 255) ||
         copyIntelBltRect(board, ri, ri, sx, sy, dx, dy, width, height, format, INTEL_BLT_BITMAP) ==
             INTEL_BLT_COPY_REJECTED) {
+#ifdef __amigaos4__
+        defaultCopy(board->BlitRectDefault, board, ri, NULL, sx, sy, dx, dy, width, height, mask, format);
+#else
         board->BlitRectDefault(board, ri, sx, sy, dx, dy, width, height, mask, format);
+#endif
     }
 }
 
@@ -164,7 +205,7 @@ static enum IntelBltCopyResult colorRect(struct BoardInfo* board, struct RenderI
         return INTEL_BLT_COPY_REJECTED;
     }
 
-    struct ExecBase* SysBase = board->ExecBase;
+    RENDER_EXEC(board->ExecBase);
     struct IntelBltRect rect = {(unsigned)x, (unsigned)y, (unsigned)width, (unsigned)height};
     ULONG color = cpp == 4 ? __builtin_bswap32(pen) : cpp == 2 ? __builtin_bswap16((UWORD)pen) : pen;
 
@@ -175,37 +216,63 @@ static enum IntelBltCopyResult colorRect(struct BoardInfo* board, struct RenderI
     return result;
 }
 
-static void fillRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD x asm("d0"),
-    WORD y asm("d1"), WORD width asm("d2"), WORD height asm("d3"), ULONG pen asm("d4"), UBYTE mask asm("d5"),
-    RGBFTYPE format asm("d7"))
+static void fillRect(struct BoardInfo* board BLT_REG("a0"), struct RenderInfo* ri BLT_REG("a1"), WORD x BLT_REG("d0"),
+    WORD y BLT_REG("d1"), WORD width BLT_REG("d2"), WORD height BLT_REG("d3"), ULONG pen BLT_REG("d4"), UBYTE mask BLT_REG("d5"),
+    RGBFTYPE format BLT_REG("d7"))
 {
     if ((format == RGBFB_CLUT && mask != 255) ||
         colorRect(board, ri, x, y, width, height, pen, format, INTEL_BLT_FILL) == INTEL_BLT_COPY_REJECTED) {
+#ifdef __amigaos4__
+        defaultColor(board, ri, x, y, width, height, pen, mask, format, false);
+#else
         board->FillRectDefault(board, ri, x, y, width, height, pen, mask, format);
+#endif
     }
 }
 
-static void invertRect(struct BoardInfo* board asm("a0"), struct RenderInfo* ri asm("a1"), WORD x asm("d0"),
-    WORD y asm("d1"), WORD width asm("d2"), WORD height asm("d3"), UBYTE mask asm("d4"), RGBFTYPE format asm("d7"))
+static void invertRect(struct BoardInfo* board BLT_REG("a0"), struct RenderInfo* ri BLT_REG("a1"), WORD x BLT_REG("d0"),
+    WORD y BLT_REG("d1"), WORD width BLT_REG("d2"), WORD height BLT_REG("d3"), UBYTE mask BLT_REG("d4"), RGBFTYPE format BLT_REG("d7"))
 {
     // Replaying an inversion after submission could undo the GPU's work.
     if (mask != 255 ||
         colorRect(board, ri, x, y, width, height, 0, format, INTEL_BLT_INVERT) == INTEL_BLT_COPY_REJECTED) {
+#ifdef __amigaos4__
+        defaultColor(board, ri, x, y, width, height, 0, mask, format, true);
+#else
         board->InvertRectDefault(board, ri, x, y, width, height, mask, format);
+#endif
     }
 }
 
-static void blitComplete(struct BoardInfo* board asm("a0"), struct RenderInfo* src asm("a1"),
-    struct RenderInfo* dst asm("a2"), WORD sx asm("d0"), WORD sy asm("d1"), WORD dx asm("d2"),
-    WORD dy asm("d3"), WORD width asm("d4"), WORD height asm("d5"), UBYTE op asm("d6"), RGBFTYPE format asm("d7"))
+static void blitComplete(struct BoardInfo* board BLT_REG("a0"), struct RenderInfo* src BLT_REG("a1"),
+    struct RenderInfo* dst BLT_REG("a2"), WORD sx BLT_REG("d0"), WORD sy BLT_REG("d1"), WORD dx BLT_REG("d2"),
+    WORD dy BLT_REG("d3"), WORD width BLT_REG("d4"), WORD height BLT_REG("d5"), UBYTE op BLT_REG("d6"), RGBFTYPE format BLT_REG("d7"))
 {
     if (op != 12 ||
         copyIntelBltRect(board, src, dst, sx, sy, dx, dy, width, height, format, INTEL_BLT_BITMAP) ==
             INTEL_BLT_COPY_REJECTED) {
+#ifdef __amigaos4__
+        defaultCopy(board->BlitRectNoMaskCompleteDefault, board, src, dst, sx, sy, dx, dy,
+            width, height, op, format);
+#else
         board->BlitRectNoMaskCompleteDefault(board, src, dst, sx, sy, dx, dy, width, height, op, format);
+#endif
     }
 }
 
+#ifdef __amigaos4__
+static ULONG stopBlitter(struct ExceptionContext* context, struct ExecBase* sys, APTR data)
+{
+    (void)context;
+    (void)sys;
+    struct IntelBlitter* blitter = data;
+
+    // Exec invokes reset callbacks with interrupts disabled. Never wait for
+    // a task or timer here. Retain the mappings if retirement times out.
+    closeIntelBcsEngine(&blitter->engine, POLLS);
+    return 0;
+}
+#else
 // ColdReboot leaves the GPU running. Retire our queue while its mappings
 // are valid so the next driver sees an idle BCS. No timer or task waits.
 static void stopBlitter(struct IntelBlitter* blitter asm("a1"))
@@ -247,16 +314,26 @@ static void installResetHook(struct IntelBlitter* blitter)
     Enable();
 }
 
+#endif
+
 void installIntelBlitter(struct IntelBlitter* b, struct IntelGraphics* hardware,
     const struct IntelScanout* fb, struct BoardInfo* board)
 {
-    struct Library* PCIEBase = hardware->pci;
+    INTEL_PCI(hardware);
     uint16_t command = pci_read_config_word(4, hardware->device);
     if (!hardware->frequency || board->CardData[1] || !board->FillRectDefault ||
         !board->BlitRectDefault || !board->BlitRectNoMaskCompleteDefault ||
         (command & 6) != 6 || command == 0xffff || !bindIntelRcsRegisters(hardware, &b->regs)) {
         return;
     }
+
+#ifdef __amigaos4__
+    RENDER_EXEC(hardware->exec);
+    if (IsNative(board->FillRectDefault) || IsNative(board->BlitRectDefault) ||
+        IsNative(board->BlitRectNoMaskCompleteDefault)) {
+        return;
+    }
+#endif
 
     // Reserve workspace beyond the three advertised framebuffers. The display
     // and software renderer keep their original memory if the region is absent.
@@ -304,18 +381,43 @@ void installIntelBlitter(struct IntelBlitter* b, struct IntelGraphics* hardware,
     b->mappings[SCRATCH].bytes = bytes - overhead;
     b->hardware = hardware;
     b->engine.power = &hardware->power;
+#ifdef __amigaos4__
+    // Register before the engine can own storage. A failed reset can leave
+    // the queue pinned even if opening it did not complete.
+    b->reset.is_Node.ln_Type = NT_INTERRUPT;
+    b->reset.is_Node.ln_Name = "intelgfx.card";
+    b->reset.is_Code = (APTR)stopBlitter;
+    b->reset.is_Data = b;
+    if (!AddResetCallback(&b->reset)) {
+        ReleasePCIRegion(hardware->device, storage);
+        return;
+    }
+#endif
     if (!initIntelBcsQueue(&b->queue, &area, &table, b->mappings, NMAPS, 1) ||
         !openIntelBcsEngine(&b->engine, &b->queue, &b->regs, POLLS)) {
         if (!b->queue.pinned) {
+#ifdef __amigaos4__
+            RemResetCallback(&b->reset);
+            // Do not leave a failed acquisition pointing into a released BAR.
+            if (b->queue.storage.cpu) {
+                releaseIntelBcsQueue(&b->queue);
+            }
+#endif
             ReleasePCIRegion(hardware->device, storage);
         }
         return;
     }
 
+#ifndef __amigaos4__
     installResetHook(b);
+#endif
     board->CardData[1] = (ULONG)b;
     board->FillRect = fillRect;
+#ifdef __amigaos4__
+    if (board->InvertRectDefault && !IsNative(board->InvertRectDefault)) {
+#else
     if (board->InvertRectDefault) {
+#endif
         board->InvertRect = invertRect;
     }
     board->BlitRect = blitRect;

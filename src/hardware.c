@@ -1,4 +1,18 @@
 /* SPDX-License-Identifier: MPL-2.0 */
+#ifdef __amigaos4__
+#ifndef __USE_INLINE__
+#define __USE_INLINE__
+#endif
+#ifndef __NOGLOBALIFACE__
+#define __NOGLOBALIFACE__
+#endif
+#define INTEL_EXEC(card) struct ExecIFace* IExec = (struct ExecIFace*)(card)->exec->MainInterface
+#define INTEL_TIMER(card) struct TimerIFace* ITimer = (card)->timer
+#else
+#define INTEL_EXEC(card) struct ExecBase* SysBase = (card)->exec
+#define INTEL_TIMER(card) struct Device* TimerBase = (card)->clock.tr_node.io_Device
+#endif
+
 #include "hardware.h"
 
 #include <stdint.h>
@@ -16,6 +30,16 @@ BOOL openIntelGraphics(struct IntelGraphics* card, struct ExecBase* exec, struct
         return FALSE;
     }
 
+#ifdef __amigaos4__
+    // Keep both interfaces for the lifetime of the card. Register and fence
+    // operations can run in a different task from the one opening the card.
+    struct ExecIFace* IExec = (struct ExecIFace*)exec->MainInterface;
+    struct PCIEIFace* IPCIE = (struct PCIEIFace*)GetInterface(PCIEBase, "main", 1, NULL);
+    if (!IPCIE) {
+        return FALSE;
+    }
+#endif
+
     ULONG mmio = 0, mmio_size = 0, mmio_flags = 0;
     ULONG port = 0, port_size = 0, port_flags = 0;
     struct TagItem resources[] = {
@@ -24,14 +48,24 @@ BOOL openIntelGraphics(struct IntelGraphics* card, struct ExecBase* exec, struct
         {PRM_MemorySize4, (ULONG)&port_size}, {PRM_MemoryFlags4, (ULONG)&port_flags}, {TAG_DONE, 0}
     };
     if (GetBoardAttrsA(device, resources) != 6 || (mmio_flags & 1) || mmio_size < 0x80000) {
+#ifdef __amigaos4__
+        DropInterface((struct Interface*)IPCIE);
+#endif
         return FALSE;
     }
 
     card->owner.ln_Name = "intelgfx.card";
     struct TagItem owner[] = {{PRM_BoardOwner, (ULONG)&card->owner}, {TAG_DONE, 0}};
     if (!SetBoardAttrsA(device, owner)) {
+#ifdef __amigaos4__
+        DropInterface((struct Interface*)IPCIE);
+#endif
         return FALSE;
     }
+
+#ifdef __amigaos4__
+    card->pci_iface = IPCIE;
+#endif
 
     card->exec = exec;
     card->pci = PCIEBase;
@@ -49,10 +83,22 @@ BOOL openIntelGraphics(struct IntelGraphics* card, struct ExecBase* exec, struct
         closeIntelGraphics(card);
         return FALSE;
     }
+
+#ifndef __amigaos4__
     struct ExecBase* SysBase = exec;
+#endif
     card->clock.tr_node.io_Message.mn_Length = sizeof(card->clock);
     if (!OpenDevice(TIMERNAME, UNIT_MICROHZ, &card->clock.tr_node, 0)) {
-        struct Device* TimerBase = card->clock.tr_node.io_Device;
+#ifdef __amigaos4__
+        card->timer = (struct TimerIFace*)GetInterface((struct Library*)card->clock.tr_node.io_Device,
+            "main", 1, NULL);
+        if (!card->timer) {
+            CloseDevice(&card->clock.tr_node);
+            card->clock.tr_node.io_Device = NULL;
+            return TRUE;
+        }
+#endif
+        INTEL_TIMER(card);
         struct EClockVal now;
         card->frequency = ReadEClock(&now);
     }
@@ -64,7 +110,7 @@ ULONG intelFenceTime(struct IntelGraphics* card)
     if (!card || !card->frequency) {
         return 0;
     }
-    struct Device* TimerBase = card->clock.tr_node.io_Device;
+    INTEL_TIMER(card);
     struct EClockVal now;
     ReadEClock(&now);
     return now.ev_lo;
@@ -73,15 +119,25 @@ ULONG intelFenceTime(struct IntelGraphics* card)
 void closeIntelGraphics(struct IntelGraphics* card)
 {
     if (card && card->device) {
-        struct ExecBase* SysBase = card->exec;
+        INTEL_EXEC(card);
+#ifdef __amigaos4__
+        if (card->timer) {
+            DropInterface((struct Interface*)card->timer);
+            card->timer = NULL;
+        }
+#endif
         if (card->clock.tr_node.io_Device && card->clock.tr_node.io_Device != (APTR)-1) {
             CloseDevice(&card->clock.tr_node);
             card->clock.tr_node.io_Device = NULL;
             card->frequency = 0;
         }
-        struct Library* PCIEBase = card->pci;
+        INTEL_PCI(card);
         struct TagItem owner[] = {{PRM_BoardOwner, 0}, {TAG_DONE, 0}};
         SetBoardAttrsA(card->device, owner);
+#ifdef __amigaos4__
+        DropInterface((struct Interface*)IPCIE);
+        card->pci_iface = NULL;
+#endif
         card->device = NULL;
         card->mmio = NULL;
         card->index_port = NULL;
@@ -94,11 +150,11 @@ BOOL readIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG* value)
         return FALSE;
     }
 
-    struct Library* PCIEBase = card->pci;
+    INTEL_PCI(card);
     if (card->mmio) {
         *value = pci_inl(card->mmio + offset);
     } else {
-        struct ExecBase* SysBase = card->exec;
+        INTEL_EXEC(card);
         Disable();
         ULONG previous = pci_inl(card->index_port);
         pci_outl(offset, card->index_port);
@@ -111,13 +167,13 @@ BOOL readIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG* value)
 
 void writeIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG value)
 {
-    struct Library* PCIEBase = card->pci;
+    INTEL_PCI(card);
     if (card->mmio) {
         pci_outl(value, card->mmio + offset);
         return;
     }
 
-    struct ExecBase* SysBase = card->exec;
+    INTEL_EXEC(card);
     Disable();
     ULONG previous = pci_inl(card->index_port);
     pci_outl(offset, card->index_port);
@@ -128,7 +184,7 @@ void writeIntelDisplay(struct IntelGraphics* card, ULONG offset, ULONG value)
 
 BOOL readIntelGttPage(struct IntelGraphics* card, ULONG page, ULONG* physical)
 {
-    struct Library* PCIEBase = card->pci;
+    INTEL_PCI(card);
     ULONG offset = page * 8;
     ULONG low, high;
 
@@ -140,7 +196,7 @@ BOOL readIntelGttPage(struct IntelGraphics* card, ULONG page, ULONG* physical)
         low = pci_inl(card->mmio + 0x800000 + offset);
         high = pci_inl(card->mmio + 0x800004 + offset);
     } else {
-        struct ExecBase* SysBase = card->exec;
+        INTEL_EXEC(card);
         Disable();
         ULONG previous = pci_inl(card->index_port);
         /* The indexed port selects the GGTT with bit 0. */

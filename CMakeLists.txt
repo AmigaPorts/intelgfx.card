@@ -12,7 +12,7 @@ if(NOT TARGET pcie)
     CPMGetPackage(pcie.library)
 endif()
 
-if(NOT TARGET rtg3d)
+if(NOT AMIGAOS4 AND NOT TARGET rtg3d)
     CPMGetPackage(rtg3d.library)
 endif()
 
@@ -20,12 +20,14 @@ if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     set(CMAKE_INSTALL_PREFIX "${CMAKE_SOURCE_DIR}/install" CACHE PATH "Install path" FORCE)
 endif()
 
-sfdc(sfd/intelgfx.sfd)
-target_include_directories(intelgfx INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-
 add_library(intelgfx_hardware OBJECT src/hardware.c src/scanout.c)
 target_include_directories(intelgfx_hardware PUBLIC include/private)
 target_link_libraries(intelgfx_hardware PUBLIC pcie)
+
+if(NOT AMIGAOS4)
+sfdc(sfd/intelgfx.sfd)
+target_include_directories(intelgfx INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
 target_compile_options(intelgfx_hardware PRIVATE -Os -m68040 -fomit-frame-pointer -ffreestanding -fno-builtin -Wall -Wextra -Werror)
 
 add_executable(intelgfx.card
@@ -69,12 +71,17 @@ if(INTELGLSLC_PACKAGE_DIR)
     install(DIRECTORY "${INTELGLSLC_PACKAGE_DIR}/licences/" DESTINATION Documentation/intelgfx.card/intelglslc)
 endif()
 
+endif()
+
 add_library(intelgfx_program STATIC src/program.c)
 target_include_directories(intelgfx_program PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:include>")
-target_compile_options(intelgfx_program PRIVATE -Os -m68020 -ffreestanding -fno-builtin -Wall -Wextra -Werror)
+
 install(TARGETS intelgfx_program ARCHIVE DESTINATION lib)
 install(FILES include/intelgfx/program.h include/intelgfx/render.h DESTINATION include/intelgfx)
+
+if(NOT AMIGAOS4)
+target_compile_options(intelgfx_program PRIVATE -Os -m68020 -ffreestanding -fno-builtin -Wall -Wextra -Werror)
 install(FILES sfd/intelgfx.sfd DESTINATION Developer/sfd)
 install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/include/ DESTINATION include)
 
@@ -106,6 +113,8 @@ add_executable(IntelRenderSurfaceTest EXCLUDE_FROM_ALL tests/render_surface.c sr
 target_include_directories(IntelRenderSurfaceTest PRIVATE include/private)
 target_compile_options(IntelRenderSurfaceTest PRIVATE -Os -m68040 -Wall -Wextra -Werror)
 target_link_options(IntelRenderSurfaceTest PRIVATE -m68040)
+
+endif()
 
 add_library(intelgfx_render STATIC EXCLUDE_FROM_ALL
     src/blitter_copy.c
@@ -143,6 +152,10 @@ add_library(intelgfx_render STATIC EXCLUDE_FROM_ALL
 )
 target_include_directories(intelgfx_render PUBLIC include/private)
 target_link_libraries(intelgfx_render PUBLIC intelgfx_program PRIVATE pcie)
+
+if(AMIGAOS4)
+    include(cmake/os4.cmake)
+else()
 target_compile_options(intelgfx_render PRIVATE -Os -m68040 -ffreestanding -fno-builtin -Wall -Wextra -Werror)
 
 add_executable(IntelRcsTest EXCLUDE_FROM_ALL tests/render_batch.c tests/render_pipeline.c tests/render_draw.c tests/render_engine.c tests/render_queue.c tests/render_region.c tests/render_wake.c)
@@ -150,6 +163,11 @@ target_compile_definitions(IntelRcsTest PRIVATE INTEL_TEST_PCI_REGION)
 target_link_libraries(IntelRcsTest PRIVATE intelgfx_render pcie)
 target_compile_options(IntelRcsTest PRIVATE -Os -m68040 -Wall -Wextra -Werror)
 target_link_options(IntelRcsTest PRIVATE -m68040)
+
+add_executable(IntelRenderServiceTest EXCLUDE_FROM_ALL tests/render_service.c)
+target_link_libraries(IntelRenderServiceTest PRIVATE intelgfx_render)
+target_compile_options(IntelRenderServiceTest PRIVATE -Os -m68040 -Wall -Wextra -Werror)
+target_link_options(IntelRenderServiceTest PRIVATE -m68040)
 
 add_executable(IntelBcsEngineTest EXCLUDE_FROM_ALL tests/blitter_engine.c tests/blitter_fixture.c)
 target_link_libraries(IntelBcsEngineTest PRIVATE intelgfx_render)
@@ -242,3 +260,4 @@ add_executable(IntelShaderDivisionTest EXCLUDE_FROM_ALL tests/shader_division.c)
 target_link_libraries(IntelShaderDivisionTest PRIVATE rtg3d)
 target_compile_options(IntelShaderDivisionTest PRIVATE -Os -m68040 -Wall -Wextra -Werror)
 target_link_options(IntelShaderDivisionTest PRIVATE -m68040)
+endif()

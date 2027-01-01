@@ -4,10 +4,7 @@
 #include "scanout.h"
 #include "fence_wait.h"
 #include "hardware.h"
-#include <boardinfo.h>
-#define __NOLIBBASE__
-#include <proto/pcie.h>
-#include <proto/exec.h>
+#include "render_board.h"
 
 struct IntelTicketWaiter {
     struct IntelTicketWaiter* next;
@@ -26,7 +23,7 @@ static bool outstanding(enum IntelDrawStatus status)
 static bool advanceRenderer(void* arg)
 {
     struct IntelRenderOwner* o = arg;
-    struct ExecBase* SysBase = o->service.exec;
+    RENDER_EXEC(o->service.exec);
     ObtainSemaphore(&o->lock);
     if (!serviceIntelDraws(&o->streams)) {
         loseIntelDrawStreams(&o->streams);
@@ -51,7 +48,7 @@ bool closeIntelRenderOwner(struct IntelRenderOwner* o, unsigned polls)
     if (o->ready) {
         /* Final close excludes new frontend calls. Check the worker's
          * retirement state under the same lock used by its timer task. */
-        struct ExecBase* SysBase = o->service.exec;
+        RENDER_EXEC(o->service.exec);
         ObtainSemaphore(&o->lock);
         sealIntelDraws(&o->streams);
         unsigned attempts = polls;
@@ -76,7 +73,7 @@ bool closeIntelRenderOwner(struct IntelRenderOwner* o, unsigned polls)
     }
 
     if (o->allocation) {
-        o->board->FreeCardMem(o->board, o->allocation);
+        freeIntelCardMemory(o->board, o->allocation);
     }
     /* Exec and P96 own no remaining references after this point. */
     unsigned char* data = (unsigned char*)o;
@@ -97,9 +94,8 @@ bool openIntelRenderOwner(struct IntelRenderOwner* o, struct IntelGraphics* hw,
         return false;
     }
 
-    struct Library* PCIEBase = hw->pci;
-    uint16_t command = pci_read_config_word(4, hw->device);
-    uint8_t revision = pci_read_config_byte(8, hw->device);
+    UBYTE revision;
+    UWORD command = intelRenderCommand(hw, &revision);
     if (command == 0xffff || (command & 6) != 6 || hw->device->device != 0x5917 || revision != 7) {
         return false;
     }
@@ -112,7 +108,7 @@ bool openIntelRenderOwner(struct IntelRenderOwner* o, struct IntelGraphics* hw,
         return false;
     }
 
-    o->allocation = board->AllocCardMem(board, needed + 4095, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+    o->allocation = allocIntelCardMemory(board, needed + 4095);
     if (!o->allocation) {
         return false;
     }
@@ -144,6 +140,9 @@ bool openIntelRenderOwner(struct IntelRenderOwner* o, struct IntelGraphics* hw,
         }
 
         struct ExecBase* SysBase = hw->exec;
+#ifdef __amigaos4__
+        RENDER_EXEC(SysBase);
+#endif
         InitSemaphore(&o->lock);
         o->ready = initIntelDrawStreams(&o->streams, &o->queue, &o->regs, o->frames, INTEL_RENDER_STREAMS,
             o->heaps, INTEL_RENDER_DRAW_HEAPS) &&
@@ -248,7 +247,7 @@ uint64_t queueIntelP96Draw(struct IntelRenderOwner* o, struct IntelP96Target* ta
         return 0;
     }
 
-    struct ExecBase* SysBase = o->service.exec;
+    RENDER_EXEC(o->service.exec);
     ObtainSemaphore(&o->lock);
     uint64_t ticket = recordDraw(o, target, program, vertices, attributes, samplers, count, constants, flip_y);
     /* A full group can start before explicit flush. An unsealed group is
@@ -266,7 +265,7 @@ uint64_t queueIntelP96Batch(struct IntelRenderOwner* o, const struct IntelP96Dra
         return 0;
     }
 
-    struct ExecBase* SysBase = o->service.exec;
+    RENDER_EXEC(o->service.exec);
     ObtainSemaphore(&o->lock);
 
     struct IntelDrawCheckpoint checkpoint;
@@ -295,7 +294,7 @@ bool flushIntelP96Draws(struct IntelRenderOwner* o)
     if (!o || !o->ready) {
         return false;
     }
-    struct ExecBase* SysBase = o->service.exec;
+    RENDER_EXEC(o->service.exec);
     ObtainSemaphore(&o->lock);
     bool ok = !o->streams.lost;
     if (ok) {
@@ -311,7 +310,7 @@ enum IntelDrawStatus queryIntelP96Draws(struct IntelRenderOwner* o, uint64_t tic
     if (!o || !o->ready) {
         return INTEL_DRAW_UNKNOWN;
     }
-    struct ExecBase* SysBase = o->service.exec;
+    RENDER_EXEC(o->service.exec);
     ObtainSemaphore(&o->lock);
     enum IntelDrawStatus status = statusIntelDraw(&o->streams, ticket);
     ReleaseSemaphore(&o->lock);
@@ -336,7 +335,7 @@ bool finishIntelP96Draws(struct IntelRenderOwner* o, uint64_t ticket, unsigned p
     }
 
     struct IntelGraphics* card = o->hardware;
-    struct ExecBase* SysBase = card->exec;
+    RENDER_EXEC(card->exec);
     struct IntelFenceWait timer = {0};
     if (!beginIntelFenceWait(card, &timer)) {
         /* A caller may exhaust its Exec signal bits. Its accepted submissions

@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "render_probe.h"
 #include "scanout.h"
-#include <boardinfo.h>
-#include <proto/pcie.h>
+#include "render_board.h"
 
 bool releaseIntelRcsProbe(struct IntelRcsProbe* probe, struct BoardInfo* board, unsigned polls)
 {
@@ -13,7 +12,7 @@ bool releaseIntelRcsProbe(struct IntelRcsProbe* probe, struct BoardInfo* board, 
     }
 
     if (probe->allocation) {
-        board->FreeCardMem(board, probe->allocation);
+        freeIntelCardMemory(board, probe->allocation);
         probe->allocation = 0;
     }
 
@@ -30,14 +29,13 @@ enum IntelRcsProbeResult verifyIntelRcsBoard(struct IntelRcsProbe* probe,
         return INTEL_RCS_PROBE_FAILED;
     }
 
-    struct Library* PCIEBase = card->pci;
-    UWORD command = pci_read_config_word(4, card->device);
+    UWORD command = intelRenderCommand(card, NULL);
     if (command == 0xffff || (command & 6U) != 6U) {
         return INTEL_RCS_PROBE_FAILED;
     }
 
     uint32_t bytes = INTEL_RCS_PROBE_BYTES + 4095;
-    probe->allocation = board->AllocCardMem(board, bytes, FALSE, FALSE, 0, NULL, RGBFB_NONE);
+    probe->allocation = allocIntelCardMemory(board, bytes);
     if (!probe->allocation) {
         return INTEL_RCS_PROBE_FAILED;
     }
@@ -50,7 +48,7 @@ enum IntelRcsProbeResult verifyIntelRcsBoard(struct IntelRcsProbe* probe,
     }
 
     if (result != INTEL_RCS_PROBE_PINNED) {
-        board->FreeCardMem(board, probe->allocation);
+        freeIntelCardMemory(board, probe->allocation);
         probe->allocation = 0;
     }
 
